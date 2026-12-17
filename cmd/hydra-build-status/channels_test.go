@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -88,5 +91,51 @@ func TestHydraJobTarget(t *testing.T) {
 	}
 	if _, _, ok := hydraJobTarget(nixpkgsRoute, PackageItem{Name: "nixosTests.lemmy", IsTest: true}); ok {
 		t.Fatal("expected nixosTests item to be skipped on nixpkgs route")
+	}
+}
+
+func TestExtractBrokenTestAttr(t *testing.T) {
+	stderrContext := `error:
+       … while calling the 'tryEval' builtin
+       … while scanning nixosTests attr 'foo.bar'
+       error: function 'anonymous lambda' called without required argument 'lib'`
+	if got := extractBrokenTestAttr(stderrContext); got != "foo.bar" {
+		t.Fatalf("extractBrokenTestAttr(context) = %q, want foo.bar", got)
+	}
+
+	stderrTruncated := `error:
+       … while evaluating the attribute 'gitea'
+         at /nix/store/zjixby1hadlbh0lw8qs57x633c14asb5-source/nixos/tests/all-tests.nix:664:3:
+       error: function 'anonymous lambda' called without required argument 'lib'`
+	if got := extractBrokenTestAttr(stderrTruncated); got != "gitea" {
+		t.Fatalf("extractBrokenTestAttr(all-tests) = %q, want gitea", got)
+	}
+
+	if !isBrokenTestOwnedByTeam("ngi", "lemmy", "", map[string]bool{"lemmy": true}) {
+		t.Fatal("expected lemmy to match team pkg set")
+	}
+	if isBrokenTestOwnedByTeam("ngi", "gitea", "", map[string]bool{"lemmy": true}) {
+		t.Fatal("expected gitea not to match ngi team pkg set")
+	}
+}
+
+func TestNixExprParse(t *testing.T) {
+	nixBin, err := exec.LookPath("nix-instantiate")
+	if err != nil {
+		t.Skip("nix-instantiate not on PATH")
+	}
+	entries, err := fs.ReadDir(nixFS, "nix")
+	if err != nil {
+		t.Fatalf("ReadDir(nixFS): %v", err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("expected embedded .nix files in nixFS")
+	}
+	for _, entry := range entries {
+		path := filepath.Join("nix", entry.Name())
+		out, err := exec.Command(nixBin, "--parse", path).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s parse failed: %v\n%s", path, err, string(out))
+		}
 	}
 }

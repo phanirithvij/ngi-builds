@@ -16,8 +16,14 @@ import (
 	"time"
 )
 
-//go:embed report.html
+//go:embed web/templates/report.html
 var reportHTMLTemplate string
+
+//go:embed web/css/report.css
+var reportCSS string
+
+//go:embed web/js/report.js
+var reportJS string
 
 type StatusCounts struct {
 	Succeeded  int
@@ -92,6 +98,8 @@ type ReportView struct {
 	Archs       []ArchGrid
 	Totals      StatusCounts
 	Issues      []IssueRow
+	CSS         template.CSS
+	JS          template.JS
 }
 
 // classifyStatus maps raw Hydra/cache/eval statuses into the 4 visual UI categories.
@@ -373,6 +381,8 @@ func renderHTMLReport(outPath, title string, entries []CheckEntry) error {
 	defer f.Close()
 
 	view := buildReportView(title, entries)
+	view.CSS = template.CSS(reportCSS)
+	view.JS = template.JS(reportJS)
 	if err := tmpl.Execute(f, view); err != nil {
 		return fmt.Errorf("executing HTML template: %w", err)
 	}

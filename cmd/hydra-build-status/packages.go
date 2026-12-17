@@ -2,12 +2,20 @@ package main
 
 import (
 	"context"
+	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 )
+
+//go:embed nix/*.nix
+var nixFS embed.FS
 
 // PackageItem represents one Nix package or NixOS test entry to verify.
 type PackageItem struct {
@@ -18,242 +26,100 @@ type PackageItem struct {
 	IsTest     bool   `json:"isTest,omitempty"`
 }
 
-const teamEvalNix = `{
-  source,
-  team,
-  systemsJson,
-  showBroken ? false,
-  includeTests ? false,
-}:
-let
-  systems = builtins.fromJSON systemsJson;
-  isTarball =
-    builtins.substring 0 7 source == "http://"
-    || builtins.substring 0 8 source == "https://";
-  nixpkgsSrc = if isTarball then fetchTarball source else (/. + source);
+// Nix evaluation expressions live under cmd/hydra-build-status/nix/*.nix
+// and are embedded into the binary via nixFS.
 
-  mkPkgs =
-    system:
-    import nixpkgsSrc {
-      inherit system;
-      config = {
-        allowBroken = true;
-        allowUnfree = false;
-        allowAliases = false;
-      };
-    };
+var (
+	brokenTestContextRe = regexp.MustCompile(`while scanning nixosTests attr '([^']+)'`)
+	brokenTestAllRe     = regexp.MustCompile(`while evaluating the attribute '(?:nixosTests\.)?([^']+)'\s*\n\s*at [^\n]*/nixos/tests/all-tests\.nix:`)
+	brokenTestFileRe    = regexp.MustCompile(`(/nix/store/[^:\s'"]+/nixos/tests/[^:\s'"]+\.nix)`)
+)
 
-  mkPermPkgs =
-    system:
-    import nixpkgsSrc {
-      inherit system;
-      config = {
-        allowBroken = true;
-        allowUnfree = true;
-        allowUnsupportedSystem = true;
-        allowInsecurePredicate = _: true;
-        allowAliases = false;
-      };
-    };
-
-  basePkgs = mkPkgs (builtins.head systems);
-  inherit (basePkgs) lib;
-
-  myTeam =
-    if !builtins.hasAttr team lib.teams then
-      throw "Team '${team}' not found in lib.teams"
-    else
-      lib.teams.${team};
-
-  teamMembers = myTeam.members or [ ];
-
-  isTeam =
-    pkg:
-    let
-      res = builtins.tryEval (
-        if builtins.hasAttr "teams" (pkg.meta or { }) then
-          if builtins.isList pkg.meta.teams then
-            builtins.elem myTeam pkg.meta.teams
-          else
-            myTeam == pkg.meta.teams
-        else
-          false
-      );
-    in
-    res.success && res.value;
-
-  isTeamOrMember =
-    val:
-    if isTeam val then
-      true
-    else
-      let
-        mRes = builtins.tryEval (val.meta.maintainers or [ ]);
-      in
-      mRes.success
-      && (
-        if builtins.isList mRes.value then
-          builtins.any (m: builtins.elem m teamMembers) mRes.value
-        else
-          builtins.elem mRes.value teamMembers
-      );
-
-  isDeriv = pkg: (builtins.tryEval (lib.isDerivation pkg)).value or false;
-  safeHasAttr = a: set: (builtins.tryEval (builtins.hasAttr a set)).value or false;
-  isPkgSet =
-    pkg:
-    (builtins.tryEval (lib.isAttrs pkg && (pkg.recurseForDerivations or false))).value or false;
-
-  collectNames =
-    prefix: set:
-    lib.concatMap (
-      name:
-      let
-        res = builtins.tryEval set.${name};
-        pkg = if res.success then res.value else null;
-        fullName = if prefix != null then "${prefix}.${name}" else name;
-      in
-      if pkg == null then
-        [ ]
-      else if isDeriv pkg then
-        if isTeam pkg then [ fullName ] else [ ]
-      else if isPkgSet pkg then
-        collectNames fullName pkg
-      else
-        [ ]
-    ) (lib.attrNames set);
-
-  # Skip callPackage helpers, NixOS module internals, and the duplicate allDrivers tree.
-  skipTestAttrs = {
-    allDrivers = true;
-    override = true;
-    overrideDerivation = true;
-    recurseForDerivations = true;
-    passthru = true;
-    nodes = true;
-    config = true;
-    options = true;
-  };
-
-  collectTests =
-    prefix: set:
-    lib.concatMap (
-      name:
-      if skipTestAttrs ? ${name} then
-        [ ]
-      else
-        let
-          res = builtins.tryEval set.${name};
-          val = if res.success then res.value else null;
-          fullName = if prefix != "" then "${prefix}.${name}" else name;
-        in
-        if val == null then
-          [ ]
-        else if isDeriv val then
-          if isTeamOrMember val then [ fullName ] else [ ]
-        else if (builtins.tryEval (lib.isAttrs val && !(safeHasAttr "override" val) && !(safeHasAttr "_type" val))).value or false then
-          collectTests fullName val
-        else
-          [ ]
-    ) (lib.attrNames set);
-
-  attrNames = collectNames null basePkgs;
-
-  evalSystem =
-    sys:
-    let
-      pkgs = if sys == builtins.head systems then basePkgs else mkPkgs sys;
-      # Evaluated lazily only if policy eval fails on a transitive dependency.
-      permPkgs = mkPermPkgs sys;
-
-      evalOne =
-        root: permRoot: isTest: displayName: name:
-        let
-          parts = lib.splitString "." name;
-          res = builtins.tryEval (lib.attrByPath parts null root);
-          drv = if res.success then res.value else null;
-          avail =
-            drv != null
-            && ((builtins.tryEval (lib.meta.availableOn pkgs.stdenv.hostPlatform drv)).value or false);
-          broken = if avail then ((builtins.tryEval (drv.meta.broken or false)).value or false) else true;
-          unfree = if avail && !broken then ((builtins.tryEval (drv.meta.unfree or false)).value or false) else false;
-          brokenOk = showBroken || !broken;
-          canEval = avail && brokenOk && !unfree;
-          out =
-            if canEval then
-              builtins.tryEval drv.outPath
-            else
-              { success = false; };
-          permOut =
-            if canEval && !out.success then
-              let
-                permRes = builtins.tryEval (lib.attrByPath parts null permRoot);
-              in
-              if permRes.success && permRes.value != null then
-                builtins.tryEval permRes.value.outPath
-              else
-                { success = false; }
-            else
-              { success = true; };
-        in
-        if out.success then
-          [
-            {
-              name = displayName;
-              path = builtins.unsafeDiscardStringContext out.value;
-              system = sys;
-              inherit isTest;
-            }
-          ]
-        else if canEval && !permOut.success then
-          [
-            {
-              name = displayName;
-              path = "";
-              system = sys;
-              evalFailed = true;
-              inherit isTest;
-            }
-          ]
-        else
-          [ ];
-
-      pkgItems = lib.concatMap (name: evalOne pkgs permPkgs false name name) attrNames;
-      testNames =
-        if includeTests && pkgs.stdenv.hostPlatform.isLinux && (pkgs ? nixosTests) then
-          collectTests "" pkgs.nixosTests
-        else
-          [ ];
-      testItems = lib.concatMap (
-        name: evalOne pkgs.nixosTests permPkgs.nixosTests true ("nixosTests." + name) name
-      ) testNames;
-    in
-    pkgItems ++ testItems;
-in
-{
-  packages = lib.concatMap evalSystem systems;
+func extractBrokenTestAttr(stderr string) string {
+	if m := brokenTestContextRe.FindStringSubmatch(stderr); len(m) >= 2 {
+		return m[1]
+	}
+	if m := brokenTestAllRe.FindStringSubmatch(stderr); len(m) >= 2 {
+		return m[1]
+	}
+	return ""
 }
-`
+
+// isBrokenTestOwnedByTeam checks whether an uncatchable nixosTests eval failure
+// likely belongs to the queried team, via matching package names or teams.<team>
+// references inside the failing nixos/tests/*.nix file.
+func isBrokenTestOwnedByTeam(team, brokenAttr, stderr string, teamPkgNames map[string]bool) bool {
+	rootAttr := strings.Split(brokenAttr, ".")[0]
+	if teamPkgNames[brokenAttr] || teamPkgNames[rootAttr] {
+		return true
+	}
+	needle := "teams." + team
+	for _, m := range brokenTestFileRe.FindAllStringSubmatch(stderr, -1) {
+		path := m[1]
+		if strings.HasSuffix(path, "/nixos/tests/all-tests.nix") {
+			continue
+		}
+		if raw, err := os.ReadFile(path); err == nil && strings.Contains(string(raw), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeEmbeddedNixDir() (string, error) {
+	tmpDir, err := os.MkdirTemp("", "hydra-build-status-nix-*")
+	if err != nil {
+		return "", fmt.Errorf("creating temp nix dir: %w", err)
+	}
+	entries, err := fs.ReadDir(nixFS, "nix")
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		return "", fmt.Errorf("reading embedded nix dir: %w", err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		data, err := fs.ReadFile(nixFS, "nix/"+entry.Name())
+		if err != nil {
+			os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("reading embedded nix file %s: %w", entry.Name(), err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, entry.Name()), data, 0o600); err != nil {
+			os.RemoveAll(tmpDir)
+			return "", fmt.Errorf("writing temp nix file %s: %w", entry.Name(), err)
+		}
+	}
+	return tmpDir, nil
+}
+
+func runNixEvalJSON(ctx context.Context, scriptName, attr string, args []string, out any) (string, error) {
+	tmpDir, err := writeEmbeddedNixDir()
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cmdArgs := append([]string{"eval", "--impure", "--json", "--file", filepath.Join(tmpDir, scriptName), attr}, args...)
+	cmd := exec.CommandContext(ctx, "nix", cmdArgs...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+
+	raw, err := cmd.Output()
+	if err != nil {
+		return stderr.String(), err
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return stderr.String(), fmt.Errorf("parsing nix eval JSON: %w", err)
+	}
+	return stderr.String(), nil
+}
 
 // evaluateTeamPackages runs `nix eval` against source (URL or local nixpkgs path)
-// and returns matching packages (and optionally NixOS tests) + store paths for each requested system.
+// and returns matching packages (and optionally chunked NixOS tests) + store paths.
 func evaluateTeamPackages(ctx context.Context, source, team string, systems []string, showBroken, includeTests bool) ([]PackageItem, error) {
 	if len(systems) == 0 {
 		return nil, nil
-	}
-
-	tmpFile, err := os.CreateTemp("", "hydra-build-status-eval-*.nix")
-	if err != nil {
-		return nil, fmt.Errorf("creating temp nix file: %w", err)
-	}
-	defer os.Remove(tmpFile.Name())
-
-	if _, err := tmpFile.WriteString(teamEvalNix); err != nil {
-		tmpFile.Close()
-		return nil, fmt.Errorf("writing temp nix file: %w", err)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return nil, err
 	}
 
 	sysJSON, err := json.Marshal(systems)
@@ -268,30 +134,115 @@ func evaluateTeamPackages(ctx context.Context, source, team string, systems []st
 		return "false"
 	}
 
-	args := []string{
-		"eval", "--impure", "--json",
-		"--file", tmpFile.Name(), "packages",
+	var items []PackageItem
+	stderr, err := runNixEvalJSON(ctx, "team-packages.nix", "packages", []string{
 		"--argstr", "source", source,
 		"--argstr", "team", team,
 		"--argstr", "systemsJson", string(sysJSON),
 		"--arg", "showBroken", boolToNix(showBroken),
-		"--arg", "includeTests", boolToNix(includeTests),
-	}
-
-	cmd := exec.CommandContext(ctx, "nix", args...)
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-
-	out, err := cmd.Output()
+	}, &items)
 	if err != nil {
-		return nil, fmt.Errorf("nix eval failed for %s: %w\n%s", source, err, stderr.String())
+		return nil, fmt.Errorf("nix eval failed for %s: %w\n%s", source, err, stderr)
 	}
 
-	var items []PackageItem
-	if err := json.Unmarshal(out, &items); err != nil {
-		return nil, fmt.Errorf("parsing nix eval JSON for %s: %w", source, err)
+	if includeTests {
+		teamPkgNames := make(map[string]bool, len(items))
+		for _, item := range items {
+			teamPkgNames[item.Name] = true
+		}
+		testItems, testErr := evaluateTeamTestsChunked(ctx, source, team, systems, showBroken, teamPkgNames)
+		if testErr != nil {
+			fmt.Fprintf(os.Stderr, "[eval] warning: nixosTests discovery failed for %s: %v\n", source, testErr)
+		} else {
+			items = append(items, testItems...)
+		}
 	}
+
 	return items, nil
+}
+
+// evaluateTeamTestsChunked evaluates pkgs.nixosTests in bounded top-level key chunks
+// so each `nix eval` process stays well within 16 GiB RAM runners.
+func evaluateTeamTestsChunked(ctx context.Context, source, team string, systems []string, showBroken bool, teamPkgNames map[string]bool) ([]PackageItem, error) {
+	var allKeys []string
+	stderr, err := runNixEvalJSON(ctx, "list-test-keys.nix", "keys", []string{
+		"--argstr", "source", source,
+		"--argstr", "system", systems[0],
+	}, &allKeys)
+	if err != nil {
+		return nil, fmt.Errorf("listing nixosTests keys: %w\n%s", err, stderr)
+	}
+	if len(allKeys) == 0 {
+		return nil, nil
+	}
+
+	sysJSON, err := json.Marshal(systems)
+	if err != nil {
+		return nil, err
+	}
+	showBrokenNix := "false"
+	if showBroken {
+		showBrokenNix = "true"
+	}
+
+	const chunkSize = 80
+	const maxSkipRetries = 10
+	var allTests []PackageItem
+
+	for start := 0; start < len(allKeys); start += chunkSize {
+		end := min(start+chunkSize, len(allKeys))
+		chunk := allKeys[start:end]
+		keysJSON, err := json.Marshal(chunk)
+		if err != nil {
+			return nil, err
+		}
+
+		skipTests := []string{}
+		var chunkItems []PackageItem
+		var chunkErr error
+		var brokenTeamTests []PackageItem
+
+		for attempt := 0; attempt <= maxSkipRetries; attempt++ {
+			skipJSON, _ := json.Marshal(skipTests)
+			var errText string
+			errText, chunkErr = runNixEvalJSON(ctx, "team-tests-chunk.nix", "tests", []string{
+				"--argstr", "source", source,
+				"--argstr", "team", team,
+				"--argstr", "systemsJson", string(sysJSON),
+				"--arg", "showBroken", showBrokenNix,
+				"--argstr", "keysJson", string(keysJSON),
+				"--argstr", "skipTestsJson", string(skipJSON),
+			}, &chunkItems)
+			if chunkErr == nil {
+				break
+			}
+			if brokenAttr := extractBrokenTestAttr(errText); brokenAttr != "" && !slices.Contains(skipTests, brokenAttr) {
+				if isBrokenTestOwnedByTeam(team, brokenAttr, errText, teamPkgNames) {
+					fmt.Fprintf(os.Stderr, "[eval] nixosTests.%s belongs to team %s and failed eval; recording Eval failed\n", brokenAttr, team)
+					for _, sys := range systems {
+						brokenTeamTests = append(brokenTeamTests, PackageItem{
+							Name:       "nixosTests." + brokenAttr,
+							System:     sys,
+							EvalFailed: true,
+							IsTest:     true,
+						})
+					}
+				} else {
+					fmt.Fprintf(os.Stderr, "[eval] skipping unrelated broken nixosTests.%s in %s and retrying chunk [%d:%d]\n", brokenAttr, source, start, end)
+				}
+				skipTests = append(skipTests, brokenAttr)
+				continue
+			}
+			fmt.Fprintf(os.Stderr, "[eval] warning: skipping nixosTests chunk [%d:%d] in %s: %v\n%s\n", start, end, source, chunkErr, errText)
+			chunkItems = nil
+			break
+		}
+
+		allTests = append(allTests, brokenTeamTests...)
+		allTests = append(allTests, chunkItems...)
+	}
+
+	return allTests, nil
 }
 
 // loadPackagesFile reads JSON package specs in any supported format:
@@ -347,12 +298,10 @@ func loadPackagesFile(filePath string) ([]PackageItem, error) {
 					Path:   firstString(typed, "path", "storePath", "out", "outPath"),
 					System: firstString(typed, "system", "platform"),
 				})
-			default:
-				items = append(items, PackageItem{Name: name})
 			}
 		}
 	default:
-		return nil, fmt.Errorf("unexpected JSON root type in %s", filePath)
+		return nil, fmt.Errorf("unsupported packages JSON format in %s", filePath)
 	}
 
 	return items, nil
@@ -360,28 +309,13 @@ func loadPackagesFile(filePath string) ([]PackageItem, error) {
 
 func firstString(m map[string]any, keys ...string) string {
 	for _, k := range keys {
-		if s, ok := m[k].(string); ok && s != "" {
-			return s
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && s != "" {
+				return s
+			}
 		}
 	}
 	return ""
-}
-
-// packagesForEvaluatedPlatform filters Nix-evaluated results to entries belonging
-// to the target platform (ignoring packages unavailable on that platform).
-func packagesForEvaluatedPlatform(items []PackageItem, platform string) []PackageItem {
-	var result []PackageItem
-	seen := make(map[string]bool)
-	for _, item := range items {
-		if item.System != "" && item.System != platform {
-			continue
-		}
-		if !seen[item.Name] {
-			seen[item.Name] = true
-			result = append(result, item)
-		}
-	}
-	return result
 }
 
 // packagesForPlatform deduplicates JSON file entries for a target platform,

@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>{{.Title}}</title>
+  <style>
+    {{.CSS}}
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <header class="hdr">
+      <div>
+        <div class="hdr-title">{{.Title}}</div>
+        <div class="hdr-meta">{{.GeneratedAt}} · keys: <span class="kbd">/</span> filter · <span class="kbd">Esc</span> clear</div>
+      </div>
+      <div class="hdr-right">
+        <input id="qInput" class="t-input" type="search" placeholder="/ filter package…" autocomplete="off" />
+        <button id="sortToggle" class="t-btn active" type="button" data-mode="issues">sort:issues</button>
+      </div>
+    </header>
+
+    <section class="counters">
+      <button class="cnt" type="button" data-global-kind="ok" aria-pressed="true" title="Toggle succeeded across whole page"><span class="cnt-lbl"><span class="cnt-swatch ok"></span>succeeded</span><span class="cnt-num ok-c">{{.Totals.Succeeded}}</span></button>
+      <button class="cnt" type="button" data-global-kind="fail" aria-pressed="true" title="Toggle failed across whole page"><span class="cnt-lbl"><span class="cnt-swatch fail"></span>failed</span><span class="cnt-num fail-c">{{.Totals.Failed}}</span></button>
+      <button class="cnt" type="button" data-global-kind="eval" aria-pressed="true" title="Toggle eval_failed across whole page"><span class="cnt-lbl"><span class="cnt-swatch eval"></span>eval_failed</span><span class="cnt-num eval-c">{{.Totals.EvalFailed}}</span></button>
+      <button class="cnt" type="button" data-global-kind="dep" aria-pressed="true" title="Toggle dep_failed across whole page"><span class="cnt-lbl"><span class="cnt-swatch dep"></span>dep_failed</span><span class="cnt-num dep-c">{{.Totals.DepFailed}}</span></button>
+    </section>
+
+    <details class="crosshair-box" id="crosshair" data-block="crosshair">
+      <summary class="block-summary">
+        <div class="crosshair-hdr">
+          <span class="crosshair-title"><span class="twisty"></span><span id="crossPkg" class="crosshair-pkg">Hover or tap a tick to inspect a package</span></span>
+          <span id="crossState"></span>
+        </div>
+      </summary>
+      <div class="mini-matrix" id="crossGrid">
+        {{range $arch := .Archs}}
+        <div class="mini-card">
+          <div class="mini-arch">{{$arch.Name}}</div>
+          {{range $row := $arch.Rows}}
+          <div class="mini-row"><span>{{$row.Channel}}</span><span style="color:var(--muted);">—</span></div>
+          {{end}}
+        </div>
+        {{end}}
+      </div>
+    </details>
+
+    <main class="grid-stack">
+      {{range $arch := .Archs}}
+      <details class="arch-pane" open data-arch="{{$arch.Name}}">
+        <summary class="block-summary">
+          <div class="pane-top">
+            <div class="pane-left">
+              <span class="pane-name"><span class="twisty"></span> {{$arch.Name}}</span>
+              <div class="health-meter" data-meter-ok="{{$arch.Counts.Succeeded}}" data-meter-fail="{{$arch.Counts.Failed}}" data-meter-eval="{{$arch.Counts.EvalFailed}}" data-meter-dep="{{$arch.Counts.DepFailed}}">
+                <div class="meter-track"></div>
+                <span class="meter-pct"></span>
+              </div>
+            </div>
+            <div class="pane-stats">
+              <button class="stat-btn ok-c" type="button" data-toggle-kind="ok" aria-pressed="true" title="Toggle Succeeded">ok={{$arch.Counts.Succeeded}}</button>
+              <button class="stat-btn fail-c" type="button" data-toggle-kind="fail" aria-pressed="true" title="Toggle Failed">fail={{$arch.Counts.Failed}}</button>
+              <button class="stat-btn eval-c" type="button" data-toggle-kind="eval" aria-pressed="true" title="Toggle Eval failed">eval={{$arch.Counts.EvalFailed}}</button>
+              <button class="stat-btn dep-c" type="button" data-toggle-kind="dep" aria-pressed="true" title="Toggle Dependency failed">dep={{$arch.Counts.DepFailed}}</button>
+            </div>
+          </div>
+        </summary>
+        <div class="rows-wrap" style="--cols: {{len $arch.Packages}};" data-orig-cols="{{len $arch.Packages}}">
+          <div class="col-cursor" aria-hidden="true"></div>
+          {{range $row := $arch.Rows}}
+          <div class="ch-line">
+            <span class="ch-lbl"><span class="ch-full">{{$row.Channel}}</span><span class="ch-short" aria-hidden="true">{{$row.ShortChannel}}</span></span>
+            <div class="slashes" data-channel="{{$row.Channel}}">
+              {{range $cell := $row.Cells}}
+              {{if eq $cell.Kind "none"}}
+              <span class="sl none" data-pkg="{{$cell.Package}}" data-alpha="{{$cell.AlphaIdx}}" data-issue="{{$cell.IssueIdx}}" data-kind="{{$cell.Kind}}" data-status="{{$cell.Status}}" title="{{$cell.Package}} · {{$row.Channel}}: {{$cell.Status}}"></span>
+              {{else}}
+              <a class="sl {{$cell.Kind}}" href="{{$cell.URL}}" target="_blank" rel="noopener" data-pkg="{{$cell.Package}}" data-alpha="{{$cell.AlphaIdx}}" data-issue="{{$cell.IssueIdx}}" data-kind="{{$cell.Kind}}" data-status="{{$cell.Status}}" title="{{$cell.Package}} · {{$row.Channel}}: {{$cell.Status}}"></a>
+              {{end}}
+              {{end}}
+            </div>
+          </div>
+          {{end}}
+        </div>
+      </details>
+      {{end}}
+    </main>
+
+    <details class="issues-box" data-block="issues" open>
+      <summary class="block-summary">
+        <div class="issues-hdr">
+          <h2><span class="twisty"></span> Issues ({{len .Issues}})</h2>
+          <div class="hdr-right">
+            <button class="t-btn active" type="button" data-status-filter="all">all</button>
+            <button class="t-btn" type="button" data-status-filter="fail">fail</button>
+            <button class="t-btn" type="button" data-status-filter="eval">eval</button>
+            <button class="t-btn" type="button" data-status-filter="dep">dep</button>
+          </div>
+        </div>
+      </summary>
+
+      {{if .Issues}}
+      <div class="table-wrap">
+        <table id="issTbl">
+          <thead><tr><th>package</th><th>channel</th><th>arch</th><th>status</th><th>url</th></tr></thead>
+          <tbody>
+            {{range .Issues}}
+            <tr data-pkg="{{.Package}}" data-kind="{{.Kind}}" data-arch="{{.Platform}}">
+              <td data-label="package">{{.Package}}</td>
+              <td data-label="channel">{{.Channel}}</td>
+              <td data-label="arch">{{.Platform}}</td>
+              <td data-label="status" class="{{.Kind}}-c">{{.Status}}</td>
+              <td data-label="url"><a class="url" href="{{.URL}}" target="_blank" rel="noopener">{{.ShortURL}}</a></td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+      {{end}}
+    </details>
+
+    <footer class="ftr">
+      <span>Generated {{.GeneratedAt}}</span>
+      <a href="https://github.com/phanirithvij/ngi-builds" target="_blank" rel="noopener">github.com/phanirithvij/ngi-builds</a>
+    </footer>
+  </div>
+
+  <script>
+    {{.JS}}
+  </script>
+</body>
+</html>

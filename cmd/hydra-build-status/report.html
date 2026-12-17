@@ -394,6 +394,22 @@
     a.url { color: #79c0ff; text-decoration: none; }
     a.url:hover { text-decoration: underline; }
 
+    .ftr {
+      margin-top: 14px;
+      padding: 10px 16px;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .ftr a { color: #79c0ff; text-decoration: none; }
+    .ftr a:hover { text-decoration: underline; }
+
     @media (max-width: 720px) {
       .frame { padding: 12px 10px 36px; }
       .ch-full { display: none; }
@@ -515,6 +531,11 @@
       </table>
       {{end}}
     </details>
+
+    <footer class="ftr">
+      <span>Generated {{.GeneratedAt}}</span>
+      <a href="https://github.com/phanirithvij/ngi-builds" target="_blank" rel="noopener">github.com/phanirithvij/ngi-builds</a>
+    </footer>
   </div>
 
   <script>

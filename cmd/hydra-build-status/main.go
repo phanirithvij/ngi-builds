@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const defaultUserAgent = "hydra-build-status.py; Nix Geospatial team; Ivan Mincik (@imincik)"
+const defaultUserAgent = "ngi-builds (+https://github.com/phanirithvij/ngi-builds)"
 
 type stringListFlag []string
 

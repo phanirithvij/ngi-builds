@@ -17,7 +17,7 @@ concurrency:
 
 env:
   NIX_CONFIG: "access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}"
-  USER_AGENT: "${{ vars.HYDRA_USER_AGENT || 'hydra-build-status.py; Nix Geospatial team; Ivan Mincik (@imincik)' }}"
+  USER_AGENT: "${{ vars.HYDRA_USER_AGENT || 'ngi-builds (+https://github.com/phanirithvij/ngi-builds)' }}"
 
 jobs:
   build-and-deploy:

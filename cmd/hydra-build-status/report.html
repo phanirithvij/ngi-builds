@@ -500,7 +500,7 @@
       {{end}}
     </main>
 
-    <details class="issues-box" open>
+    <details class="issues-box" data-block="issues" open>
       <summary class="block-summary">
         <div class="issues-hdr">
           <h2><span class="twisty"></span> Issues ({{len .Issues}})</h2>
@@ -566,11 +566,117 @@
       const initialCrossHTML = crossGrid.innerHTML;
 
       let activeKind = "all";
+      let hydrating = true;
       let pinnedPkg = "";
       let pinnedArch = "";
       let activeInspectArch = "";
       let issuePkgs = Array.from(new Set(Array.from(document.querySelectorAll("#issTbl tbody tr")).map((r) => r.dataset.pkg)));
       let issueCursor = -1;
+
+      const STORAGE_KEY = "ngi-builds-ui-v1";
+      const VALID_KINDS = ["ok", "fail", "eval", "dep"];
+      const VALID_ISSUE_FILTERS = ["all", "fail", "eval", "dep"];
+
+      function resetStoredState() {
+        try {
+          window.localStorage.removeItem(STORAGE_KEY);
+        } catch (_) {}
+      }
+
+      function loadStoredState() {
+        let raw = null;
+        try {
+          raw = window.localStorage.getItem(STORAGE_KEY);
+        } catch (_) {
+          return null;
+        }
+        if (!raw) return null;
+
+        try {
+          const data = JSON.parse(raw);
+          if (!data || typeof data !== "object" || Array.isArray(data) || data.v !== 1) {
+            resetStoredState();
+            return null;
+          }
+
+          const clean = { v: 1, sort: "issues", issueFilter: "all", archKinds: {}, openBlocks: {} };
+
+          if (data.sort !== undefined) {
+            if (data.sort !== "issues" && data.sort !== "alpha") {
+              resetStoredState();
+              return null;
+            }
+            clean.sort = data.sort;
+          }
+
+          if (data.issueFilter !== undefined) {
+            if (!VALID_ISSUE_FILTERS.includes(data.issueFilter)) {
+              resetStoredState();
+              return null;
+            }
+            clean.issueFilter = data.issueFilter;
+          }
+
+          if (data.archKinds !== undefined) {
+            if (!data.archKinds || typeof data.archKinds !== "object" || Array.isArray(data.archKinds)) {
+              resetStoredState();
+              return null;
+            }
+            for (const [arch, kinds] of Object.entries(data.archKinds)) {
+              if (!Array.isArray(kinds) || kinds.some((k) => typeof k !== "string" || !VALID_KINDS.includes(k))) {
+                resetStoredState();
+                return null;
+              }
+              clean.archKinds[arch] = Array.from(new Set(kinds));
+            }
+          }
+
+          if (data.openBlocks !== undefined) {
+            if (!data.openBlocks || typeof data.openBlocks !== "object" || Array.isArray(data.openBlocks)) {
+              resetStoredState();
+              return null;
+            }
+            for (const [block, isOpen] of Object.entries(data.openBlocks)) {
+              if (typeof isOpen !== "boolean") {
+                resetStoredState();
+                return null;
+              }
+              clean.openBlocks[block] = isOpen;
+            }
+          }
+
+          return clean;
+        } catch (_) {
+          resetStoredState();
+          return null;
+        }
+      }
+
+      function saveStoredState() {
+        if (hydrating) return;
+        try {
+          const archKinds = {};
+          archControllers.forEach((ctrl, arch) => {
+            archKinds[arch] = VALID_KINDS.filter((k) => ctrl.enabled.has(k));
+          });
+          const openBlocks = {};
+          document.querySelectorAll(".arch-pane[data-arch]").forEach((p) => {
+            openBlocks[p.dataset.arch] = Boolean(p.open);
+          });
+          const issuesBox = document.querySelector(".issues-box[data-block='issues']");
+          if (issuesBox) {
+            openBlocks.issues = Boolean(issuesBox.open);
+          }
+          const payload = {
+            v: 1,
+            sort: sortToggle.dataset.mode === "alpha" ? "alpha" : "issues",
+            issueFilter: VALID_ISSUE_FILTERS.includes(activeKind) ? activeKind : "all",
+            archKinds,
+            openBlocks,
+          };
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+        } catch (_) {}
+      }
 
       function hideColumnCursors() {
         document.querySelectorAll(".col-cursor").forEach((c) => {
@@ -720,6 +826,7 @@
             setKind(kind, !enabledKinds.has(kind));
             syncGlobalButtons();
             applyFilters();
+            saveStoredState();
           });
         });
       });
@@ -732,6 +839,7 @@
           archControllers.forEach((c) => c.setKind(kind, targetOn));
           syncGlobalButtons();
           applyFilters();
+          saveStoredState();
         });
       });
 
@@ -759,8 +867,16 @@
       document.querySelectorAll(".arch-pane").forEach((pane) => {
         pane.addEventListener("toggle", () => {
           if (pinnedPkg) positionColumnCursor(pinnedPkg, pinnedArch);
+          saveStoredState();
         });
       });
+
+      const issuesBoxEl = document.querySelector(".issues-box[data-block='issues']");
+      if (issuesBoxEl) {
+        issuesBoxEl.addEventListener("toggle", () => {
+          saveStoredState();
+        });
+      }
 
       window.addEventListener("resize", () => {
         if (pinnedPkg) positionColumnCursor(pinnedPkg, pinnedArch);
@@ -786,29 +902,80 @@
       qInput.addEventListener("search", applyFilters);
       qInput.addEventListener("change", applyFilters);
 
+      function applySort(mode) {
+        const cleanMode = mode === "alpha" ? "alpha" : "issues";
+        sortToggle.dataset.mode = cleanMode;
+        sortToggle.textContent = cleanMode === "issues" ? "sort:issues" : "sort:alpha";
+        sortToggle.classList.toggle("active", cleanMode === "issues");
+        document.querySelectorAll(".slashes").forEach((row) => {
+          const nodes = Array.from(row.children);
+          nodes.sort((a, b) => Number(a.dataset[cleanMode === "issues" ? "issue" : "alpha"]) - Number(b.dataset[cleanMode === "issues" ? "issue" : "alpha"]));
+          row.append(...nodes);
+        });
+        if (pinnedPkg) positionColumnCursor(pinnedPkg, pinnedArch);
+      }
+
+      function applyIssueFilter(kind) {
+        activeKind = VALID_ISSUE_FILTERS.includes(kind) ? kind : "all";
+        filterBtns.forEach((b) => {
+          b.classList.toggle("active", b.dataset.statusFilter === activeKind);
+        });
+      }
+
       filterBtns.forEach((btn) => {
         btn.addEventListener("click", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          filterBtns.forEach((b) => b.classList.remove("active"));
-          btn.classList.add("active");
-          activeKind = btn.dataset.statusFilter;
+          applyIssueFilter(btn.dataset.statusFilter);
           applyFilters();
+          saveStoredState();
         });
       });
 
       sortToggle.addEventListener("click", () => {
         const mode = sortToggle.dataset.mode === "issues" ? "alpha" : "issues";
-        sortToggle.dataset.mode = mode;
-        sortToggle.textContent = mode === "issues" ? "sort:issues" : "sort:alpha";
-        sortToggle.classList.toggle("active", mode === "issues");
-        document.querySelectorAll(".slashes").forEach((row) => {
-          const nodes = Array.from(row.children);
-          nodes.sort((a, b) => Number(a.dataset[mode === "issues" ? "issue" : "alpha"]) - Number(b.dataset[mode === "issues" ? "issue" : "alpha"]));
-          row.append(...nodes);
-        });
-        if (pinnedPkg) positionColumnCursor(pinnedPkg, pinnedArch);
+        applySort(mode);
+        saveStoredState();
       });
+
+      // Restore persisted UI toggles, resetting corrupted storage safely.
+      try {
+        const saved = loadStoredState();
+        if (saved) {
+          Object.entries(saved.archKinds).forEach(([arch, kinds]) => {
+            const ctrl = archControllers.get(arch);
+            if (!ctrl) return;
+            const kindSet = new Set(kinds);
+            VALID_KINDS.forEach((k) => ctrl.setKind(k, kindSet.has(k)));
+          });
+          syncGlobalButtons();
+
+          Object.entries(saved.openBlocks).forEach(([block, isOpen]) => {
+            const el = block === "issues"
+              ? issuesBoxEl
+              : document.querySelector(`.arch-pane[data-arch="${CSS.escape(block)}"]`);
+            if (el) el.open = isOpen;
+          });
+
+          applyIssueFilter(saved.issueFilter);
+          if (saved.sort !== "issues") {
+            applySort(saved.sort);
+          }
+          applyFilters();
+        }
+      } catch (_) {
+        resetStoredState();
+        archControllers.forEach((ctrl) => VALID_KINDS.forEach((k) => ctrl.setKind(k, true)));
+        syncGlobalButtons();
+        document.querySelectorAll(".arch-pane, .issues-box").forEach((el) => { el.open = true; });
+        applyIssueFilter("all");
+        applySort("issues");
+        applyFilters();
+      } finally {
+        window.setTimeout(() => {
+          hydrating = false;
+        }, 0);
+      }
 
       document.addEventListener("keydown", (ev) => {
         if (ev.key === "/" && document.activeElement !== qInput) {

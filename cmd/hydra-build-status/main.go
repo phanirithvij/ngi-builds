@@ -318,6 +318,7 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 
 	var plan []plannedRoute
 	neededSystemsBySource := make(map[string][]string)
+	sourceNeedsTests := make(map[string]bool)
 
 	for _, target := range targets {
 		for _, arch := range cfg.Platforms {
@@ -352,6 +353,9 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 			if !slices.Contains(neededSystemsBySource[src], arch) {
 				neededSystemsBySource[src] = append(neededSystemsBySource[src], arch)
 			}
+			if route.HydraProject == "nixos" {
+				sourceNeedsTests[src] = true
+			}
 		}
 	}
 
@@ -364,15 +368,15 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 
 	for src, systems := range neededSystemsBySource {
 		wg.Add(1)
-		go func(source string, syss []string) {
+		go func(source string, syss []string, includeTests bool) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
 			if cfg.Verbose {
-				fmt.Fprintf(os.Stderr, "[eval] team=%s systems=%v source=%s\n", cfg.Team, syss, source)
+				fmt.Fprintf(os.Stderr, "[eval] team=%s systems=%v tests=%v source=%s\n", cfg.Team, syss, includeTests, source)
 			}
-			items, err := evaluateTeamPackages(ctx, source, cfg.Team, syss, cfg.ShowBroken)
+			items, err := evaluateTeamPackages(ctx, source, cfg.Team, syss, cfg.ShowBroken, includeTests)
 			evalMu.Lock()
 			if err != nil && evalErr == nil {
 				evalErr = err
@@ -380,7 +384,7 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 				evalResults[source] = items
 			}
 			evalMu.Unlock()
-		}(src, systems)
+		}(src, systems, sourceNeedsTests[src])
 	}
 	wg.Wait()
 	if evalErr != nil {
@@ -397,6 +401,19 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 	return entries, nil
 }
 
+// hydraJobTarget returns the Hydra job prefix and attribute name for an item on route.
+// Returns ok=false when a NixOS VM test is scheduled against a non-nixos jobset.
+func hydraJobTarget(route PlatformRoute, item PackageItem) (prefix, attr string, ok bool) {
+	isTest := item.IsTest || strings.HasPrefix(item.Name, "nixosTests.")
+	if !isTest {
+		return route.JobPrefix, item.Name, true
+	}
+	if route.HydraProject != "nixos" {
+		return "", "", false
+	}
+	return "nixos.tests.", strings.TrimPrefix(item.Name, "nixosTests."), true
+}
+
 func checkTarget(
 	ctx context.Context,
 	cfg Config,
@@ -407,35 +424,43 @@ func checkTarget(
 	route PlatformRoute,
 	items []PackageItem,
 ) []CheckEntry {
+	filtered := make([]PackageItem, 0, len(items))
+	for _, item := range items {
+		if _, _, ok := hydraJobTarget(route, item); ok {
+			filtered = append(filtered, item)
+		}
+	}
+
 	var hits map[string]string
 	if !cfg.NoCache {
-		hits = cache.CheckPackages(ctx, route.ChannelName, items, cfg.Verbose)
+		hits = cache.CheckPackages(ctx, route.ChannelName, filtered, cfg.Verbose)
 	} else {
 		hits = make(map[string]string)
 	}
 
-	results := make([]CheckEntry, 0, len(items))
+	results := make([]CheckEntry, 0, len(filtered))
 	hydraQueries := 0
 	failures := 0
 
-	for _, item := range items {
+	for _, item := range filtered {
+		jobPrefix, jobAttr, _ := hydraJobTarget(route, item)
 		var status, finalURL string
 
 		if item.EvalFailed {
 			status = "Eval failed"
 			finalURL = fmt.Sprintf("%s/job/%s/%s/%s%s.%s/all",
-				cfg.HydraURL, route.HydraProject, route.HydraJobset, route.JobPrefix, item.Name, platform)
+				cfg.HydraURL, route.HydraProject, route.HydraJobset, jobPrefix, jobAttr, platform)
 		} else if narURL, ok := hits[item.Name]; ok {
 			status = "Succeeded"
 			finalURL = narURL
 		} else if cfg.CacheOnly {
 			status = "Not cached"
 			finalURL = fmt.Sprintf("%s/job/%s/%s/%s%s.%s/all",
-				cfg.HydraURL, route.HydraProject, route.HydraJobset, route.JobPrefix, item.Name, platform)
+				cfg.HydraURL, route.HydraProject, route.HydraJobset, jobPrefix, jobAttr, platform)
 		} else {
 			hydraQueries++
 			status, finalURL = hydra.QueryBuildStatus(
-				ctx, route.HydraProject, route.HydraJobset, route.JobPrefix, item.Name, platform,
+				ctx, route.HydraProject, route.HydraJobset, jobPrefix, jobAttr, platform,
 			)
 		}
 
@@ -456,7 +481,7 @@ func checkTarget(
 
 	if cfg.Verbose {
 		fmt.Fprintf(os.Stderr, "[%s/%s] total=%d cached=%d hydra=%d failed=%d\n",
-			channel, platform, len(items), len(hits), hydraQueries, failures)
+			channel, platform, len(filtered), len(hits), hydraQueries, failures)
 	}
 
 	return results

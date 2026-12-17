@@ -75,3 +75,18 @@ func TestSortChannelsOrder(t *testing.T) {
 		t.Fatalf("sortChannels = %v, want %v", got, want)
 	}
 }
+
+func TestHydraJobTarget(t *testing.T) {
+	nixosRoute := PlatformRoute{HydraProject: "nixos", HydraJobset: "unstable", JobPrefix: "nixpkgs."}
+	nixpkgsRoute := PlatformRoute{HydraProject: "nixpkgs", HydraJobset: "unstable", JobPrefix: ""}
+
+	if prefix, attr, ok := hydraJobTarget(nixosRoute, PackageItem{Name: "lemmy"}); !ok || prefix != "nixpkgs." || attr != "lemmy" {
+		t.Fatalf("pkg on nixos route = (%q, %q, %v), want (nixpkgs., lemmy, true)", prefix, attr, ok)
+	}
+	if prefix, attr, ok := hydraJobTarget(nixosRoute, PackageItem{Name: "nixosTests.taler.basic", IsTest: true}); !ok || prefix != "nixos.tests." || attr != "taler.basic" {
+		t.Fatalf("test on nixos route = (%q, %q, %v), want (nixos.tests., taler.basic, true)", prefix, attr, ok)
+	}
+	if _, _, ok := hydraJobTarget(nixpkgsRoute, PackageItem{Name: "nixosTests.lemmy", IsTest: true}); ok {
+		t.Fatal("expected nixosTests item to be skipped on nixpkgs route")
+	}
+}

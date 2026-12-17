@@ -9,12 +9,13 @@ import (
 	"strings"
 )
 
-// PackageItem represents one Nix package entry to verify.
+// PackageItem represents one Nix package or NixOS test entry to verify.
 type PackageItem struct {
 	Name       string `json:"name"`
 	Path       string `json:"path,omitempty"`
 	System     string `json:"system,omitempty"`
 	EvalFailed bool   `json:"evalFailed,omitempty"`
+	IsTest     bool   `json:"isTest,omitempty"`
 }
 
 const teamEvalNix = `{
@@ -22,6 +23,7 @@ const teamEvalNix = `{
   team,
   systemsJson,
   showBroken ? false,
+  includeTests ? false,
 }:
 let
   systems = builtins.fromJSON systemsJson;
@@ -63,6 +65,8 @@ let
     else
       lib.teams.${team};
 
+  teamMembers = myTeam.members or [ ];
+
   isTeam =
     pkg:
     let
@@ -78,7 +82,24 @@ let
     in
     res.success && res.value;
 
+  isTeamOrMember =
+    val:
+    if isTeam val then
+      true
+    else
+      let
+        mRes = builtins.tryEval (val.meta.maintainers or [ ]);
+      in
+      mRes.success
+      && (
+        if builtins.isList mRes.value then
+          builtins.any (m: builtins.elem m teamMembers) mRes.value
+        else
+          builtins.elem mRes.value teamMembers
+      );
+
   isDeriv = pkg: (builtins.tryEval (lib.isDerivation pkg)).value or false;
+  safeHasAttr = a: set: (builtins.tryEval (builtins.hasAttr a set)).value or false;
   isPkgSet =
     pkg:
     (builtins.tryEval (lib.isAttrs pkg && (pkg.recurseForDerivations or false))).value or false;
@@ -102,6 +123,40 @@ let
         [ ]
     ) (lib.attrNames set);
 
+  # Skip callPackage helpers, NixOS module internals, and the duplicate allDrivers tree.
+  skipTestAttrs = {
+    allDrivers = true;
+    override = true;
+    overrideDerivation = true;
+    recurseForDerivations = true;
+    passthru = true;
+    nodes = true;
+    config = true;
+    options = true;
+  };
+
+  collectTests =
+    prefix: set:
+    lib.concatMap (
+      name:
+      if skipTestAttrs ? ${name} then
+        [ ]
+      else
+        let
+          res = builtins.tryEval set.${name};
+          val = if res.success then res.value else null;
+          fullName = if prefix != "" then "${prefix}.${name}" else name;
+        in
+        if val == null then
+          [ ]
+        else if isDeriv val then
+          if isTeamOrMember val then [ fullName ] else [ ]
+        else if (builtins.tryEval (lib.isAttrs val && !(safeHasAttr "override" val) && !(safeHasAttr "_type" val))).value or false then
+          collectTests fullName val
+        else
+          [ ]
+    ) (lib.attrNames set);
+
   attrNames = collectNames null basePkgs;
 
   evalSystem =
@@ -110,57 +165,70 @@ let
       pkgs = if sys == builtins.head systems then basePkgs else mkPkgs sys;
       # Evaluated lazily only if policy eval fails on a transitive dependency.
       permPkgs = mkPermPkgs sys;
-    in
-    lib.concatMap (
-      name:
-      let
-        parts = lib.splitString "." name;
-        res = builtins.tryEval (lib.attrByPath parts null pkgs);
-        pkg = if res.success then res.value else null;
-        avail =
-          pkg != null
-          && ((builtins.tryEval (lib.meta.availableOn pkgs.stdenv.hostPlatform pkg)).value or false);
-        broken = if avail then ((builtins.tryEval (pkg.meta.broken or false)).value or false) else true;
-        unfree = if avail && !broken then ((builtins.tryEval (pkg.meta.unfree or false)).value or false) else false;
-        brokenOk = showBroken || !broken;
-        canEval = avail && brokenOk && !unfree;
-        out =
-          if canEval then
-            builtins.tryEval pkg.outPath
-          else
-            { success = false; };
-        permOut =
-          if canEval && !out.success then
-            let
-              permRes = builtins.tryEval (lib.attrByPath parts null permPkgs);
-            in
-            if permRes.success && permRes.value != null then
-              builtins.tryEval permRes.value.outPath
+
+      evalOne =
+        root: permRoot: isTest: displayName: name:
+        let
+          parts = lib.splitString "." name;
+          res = builtins.tryEval (lib.attrByPath parts null root);
+          drv = if res.success then res.value else null;
+          avail =
+            drv != null
+            && ((builtins.tryEval (lib.meta.availableOn pkgs.stdenv.hostPlatform drv)).value or false);
+          broken = if avail then ((builtins.tryEval (drv.meta.broken or false)).value or false) else true;
+          unfree = if avail && !broken then ((builtins.tryEval (drv.meta.unfree or false)).value or false) else false;
+          brokenOk = showBroken || !broken;
+          canEval = avail && brokenOk && !unfree;
+          out =
+            if canEval then
+              builtins.tryEval drv.outPath
             else
-              { success = false; }
-          else
-            { success = true; };
-      in
-      if out.success then
-        [
-          {
-            inherit name;
-            path = builtins.unsafeDiscardStringContext out.value;
-            system = sys;
-          }
-        ]
-      else if canEval && !permOut.success then
-        [
-          {
-            inherit name;
-            path = "";
-            system = sys;
-            evalFailed = true;
-          }
-        ]
-      else
-        [ ]
-    ) attrNames;
+              { success = false; };
+          permOut =
+            if canEval && !out.success then
+              let
+                permRes = builtins.tryEval (lib.attrByPath parts null permRoot);
+              in
+              if permRes.success && permRes.value != null then
+                builtins.tryEval permRes.value.outPath
+              else
+                { success = false; }
+            else
+              { success = true; };
+        in
+        if out.success then
+          [
+            {
+              name = displayName;
+              path = builtins.unsafeDiscardStringContext out.value;
+              system = sys;
+              inherit isTest;
+            }
+          ]
+        else if canEval && !permOut.success then
+          [
+            {
+              name = displayName;
+              path = "";
+              system = sys;
+              evalFailed = true;
+              inherit isTest;
+            }
+          ]
+        else
+          [ ];
+
+      pkgItems = lib.concatMap (name: evalOne pkgs permPkgs false name name) attrNames;
+      testNames =
+        if includeTests && pkgs.stdenv.hostPlatform.isLinux && (pkgs ? nixosTests) then
+          collectTests "" pkgs.nixosTests
+        else
+          [ ];
+      testItems = lib.concatMap (
+        name: evalOne pkgs.nixosTests permPkgs.nixosTests true ("nixosTests." + name) name
+      ) testNames;
+    in
+    pkgItems ++ testItems;
 in
 {
   packages = lib.concatMap evalSystem systems;
@@ -168,8 +236,8 @@ in
 `
 
 // evaluateTeamPackages runs `nix eval` against source (URL or local nixpkgs path)
-// and returns matching packages + store paths for each requested system.
-func evaluateTeamPackages(ctx context.Context, source, team string, systems []string, showBroken bool) ([]PackageItem, error) {
+// and returns matching packages (and optionally NixOS tests) + store paths for each requested system.
+func evaluateTeamPackages(ctx context.Context, source, team string, systems []string, showBroken, includeTests bool) ([]PackageItem, error) {
 	if len(systems) == 0 {
 		return nil, nil
 	}
@@ -193,9 +261,11 @@ func evaluateTeamPackages(ctx context.Context, source, team string, systems []st
 		return nil, err
 	}
 
-	showBrokenNix := "false"
-	if showBroken {
-		showBrokenNix = "true"
+	boolToNix := func(b bool) string {
+		if b {
+			return "true"
+		}
+		return "false"
 	}
 
 	args := []string{
@@ -204,7 +274,8 @@ func evaluateTeamPackages(ctx context.Context, source, team string, systems []st
 		"--argstr", "source", source,
 		"--argstr", "team", team,
 		"--argstr", "systemsJson", string(sysJSON),
-		"--arg", "showBroken", showBrokenNix,
+		"--arg", "showBroken", boolToNix(showBroken),
+		"--arg", "includeTests", boolToNix(includeTests),
 	}
 
 	cmd := exec.CommandContext(ctx, "nix", args...)

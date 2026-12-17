@@ -48,8 +48,23 @@ func shortChannelName(ch string) string {
 	case "nixos-unstable":
 		return "nu"
 	default:
-		return strings.TrimPrefix(ch, "nixos-")
+		s := strings.TrimPrefix(strings.TrimPrefix(ch, "nixos-"), "nixpkgs-")
+		return strings.TrimSuffix(s, "-darwin")
 	}
+}
+
+// normalizeEntryChannel fixes legacy JSON entries where Darwin stable channels
+// were labeled nixos-YY.MM instead of nixpkgs-YY.MM / nixpkgs-YY.MM-darwin.
+func normalizeEntryChannel(platform, channel, url string) string {
+	if platform != "aarch64-darwin" || !strings.HasPrefix(channel, "nixos-") || channel == "nixos-unstable" {
+		return channel
+	}
+	ver := strings.TrimPrefix(channel, "nixos-")
+	darwinName := "nixpkgs-" + ver + "-darwin"
+	if strings.Contains(url, darwinName) {
+		return darwinName
+	}
+	return "nixpkgs-" + ver
 }
 
 type ArchGrid struct {
@@ -161,6 +176,7 @@ func buildReportView(title string, entries []CheckEntry) ReportView {
 		if e.Platform == "x86_64-darwin" {
 			continue
 		}
+		e.Channel = normalizeEntryChannel(e.Platform, e.Channel, e.URL)
 		seenChannels[e.Channel] = true
 		seenArchs[e.Platform] = true
 		lookup[key{arch: e.Platform, channel: e.Channel, pkg: e.Package}] = e

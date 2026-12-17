@@ -314,8 +314,18 @@
       align-items: center;
       gap: 8px;
       min-height: 20px;
-      margin-bottom: 8px;
       color: var(--muted);
+    }
+    details[open] > summary.block-summary .crosshair-hdr {
+      margin-bottom: 8px;
+    }
+
+    .crosshair-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1 1 auto;
     }
 
     .crosshair-pkg {
@@ -382,6 +392,7 @@
       gap: 8px;
     }
 
+    .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td {
       text-align: left;
@@ -411,6 +422,8 @@
 
     @media (max-width: 720px) {
       .frame { padding: 12px 10px 36px; }
+      .hdr-right { width: 100%; }
+      .t-input { flex: 1 1 140px; width: auto; min-width: 0; }
       .ch-full { display: none; }
       .ch-short { display: inline; }
       .ch-line {
@@ -419,6 +432,35 @@
         min-width: min(460px, calc(var(--cols) * 12px));
       }
       .crosshair-hdr { flex-wrap: wrap; }
+      .issues-box .hdr-right { width: auto; }
+      #issTbl thead { display: none; }
+      #issTbl, #issTbl tbody, #issTbl tr, #issTbl td { display: block; width: 100%; }
+      #issTbl tr {
+        border: 1px solid var(--line);
+        background: var(--panel-2);
+        padding: 8px 10px;
+        margin-bottom: 8px;
+      }
+      #issTbl tr:last-child { margin-bottom: 0; }
+      #issTbl td {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 12px;
+        padding: 3px 0;
+        border-bottom: none;
+        text-align: right;
+        overflow-wrap: anywhere;
+        word-break: break-word;
+      }
+      #issTbl td::before {
+        content: attr(data-label);
+        color: var(--muted);
+        font-size: 10px;
+        text-transform: uppercase;
+        flex-shrink: 0;
+        text-align: left;
+      }
     }
   </style>
 </head>
@@ -427,7 +469,7 @@
     <header class="hdr">
       <div>
         <div class="hdr-title">{{.Title}}</div>
-        <div class="hdr-meta">{{.GeneratedAt}} · keys: <span class="kbd">/</span> filter · <span class="kbd">j</span>/<span class="kbd">k</span> step issues · <span class="kbd">Esc</span> unpin</div>
+        <div class="hdr-meta">{{.GeneratedAt}} · keys: <span class="kbd">/</span> filter · <span class="kbd">Esc</span> clear</div>
       </div>
       <div class="hdr-right">
         <input id="qInput" class="t-input" type="search" placeholder="/ filter package…" autocomplete="off" />
@@ -442,11 +484,13 @@
       <button class="cnt" type="button" data-global-kind="dep" aria-pressed="true" title="Toggle dep_failed across whole page"><span class="cnt-lbl"><span class="cnt-swatch dep"></span>dep_failed</span><span class="cnt-num dep-c">{{.Totals.DepFailed}}</span></button>
     </section>
 
-    <section class="crosshair-box" id="crosshair">
-      <div class="crosshair-hdr">
-        <span id="crossPkg" class="crosshair-pkg">Hover or press j / k to inspect a package across all architectures</span>
-        <span id="crossState"></span>
-      </div>
+    <details class="crosshair-box" id="crosshair" data-block="crosshair">
+      <summary class="block-summary">
+        <div class="crosshair-hdr">
+          <span class="crosshair-title"><span class="twisty"></span><span id="crossPkg" class="crosshair-pkg">Hover or tap a tick to inspect a package</span></span>
+          <span id="crossState"></span>
+        </div>
+      </summary>
       <div class="mini-matrix" id="crossGrid">
         {{range $arch := .Archs}}
         <div class="mini-card">
@@ -457,7 +501,7 @@
         </div>
         {{end}}
       </div>
-    </section>
+    </details>
 
     <main class="grid-stack">
       {{range $arch := .Archs}}
@@ -514,20 +558,22 @@
       </summary>
 
       {{if .Issues}}
-      <table id="issTbl">
-        <thead><tr><th>package</th><th>channel</th><th>arch</th><th>status</th><th>url</th></tr></thead>
-        <tbody>
-          {{range .Issues}}
-          <tr data-pkg="{{.Package}}" data-kind="{{.Kind}}" data-arch="{{.Platform}}">
-            <td>{{.Package}}</td>
-            <td>{{.Channel}}</td>
-            <td>{{.Platform}}</td>
-            <td class="{{.Kind}}-c">{{.Status}}</td>
-            <td><a class="url" href="{{.URL}}" target="_blank" rel="noopener">{{.ShortURL}}</a></td>
-          </tr>
-          {{end}}
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table id="issTbl">
+          <thead><tr><th>package</th><th>channel</th><th>arch</th><th>status</th><th>url</th></tr></thead>
+          <tbody>
+            {{range .Issues}}
+            <tr data-pkg="{{.Package}}" data-kind="{{.Kind}}" data-arch="{{.Platform}}">
+              <td data-label="package">{{.Package}}</td>
+              <td data-label="channel">{{.Channel}}</td>
+              <td data-label="arch">{{.Platform}}</td>
+              <td data-label="status" class="{{.Kind}}-c">{{.Status}}</td>
+              <td data-label="url"><a class="url" href="{{.URL}}" target="_blank" rel="noopener">{{.ShortURL}}</a></td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
       {{end}}
     </details>
 
@@ -570,8 +616,7 @@
       let pinnedPkg = "";
       let pinnedArch = "";
       let activeInspectArch = "";
-      let issuePkgs = Array.from(new Set(Array.from(document.querySelectorAll("#issTbl tbody tr")).map((r) => r.dataset.pkg)));
-      let issueCursor = -1;
+      let lastPointerType = "mouse";
 
       const STORAGE_KEY = "ngi-builds-ui-v1";
       const VALID_KINDS = ["ok", "fail", "eval", "dep"];
@@ -660,13 +705,10 @@
             archKinds[arch] = VALID_KINDS.filter((k) => ctrl.enabled.has(k));
           });
           const openBlocks = {};
-          document.querySelectorAll(".arch-pane[data-arch]").forEach((p) => {
-            openBlocks[p.dataset.arch] = Boolean(p.open);
+          document.querySelectorAll(".arch-pane[data-arch], [data-block]").forEach((p) => {
+            const key = p.dataset.arch || p.dataset.block;
+            if (key) openBlocks[key] = Boolean(p.open);
           });
-          const issuesBox = document.querySelector(".issues-box[data-block='issues']");
-          if (issuesBox) {
-            openBlocks.issues = Boolean(issuesBox.open);
-          }
           const payload = {
             v: 1,
             sort: sortToggle.dataset.mode === "alpha" ? "alpha" : "issues",
@@ -737,13 +779,13 @@
         activeInspectArch = targetArch;
         if (!pkg) {
           hideColumnCursors();
-          crossPkg.textContent = "Hover or press j / k to inspect a package across all architectures";
+          crossPkg.textContent = "Hover or tap a tick to inspect a package";
           crossState.textContent = "";
           crossGrid.innerHTML = initialCrossHTML;
           return;
         }
         crossPkg.textContent = pkg;
-        crossState.textContent = pinned ? "[PINNED · Esc to clear]" : "[HOVER · click to pin]";
+        crossState.textContent = pinned ? "[PINNED · clear]" : "[HOVER · tap/click to pin]";
 
         const byArch = new Map();
         document.querySelectorAll(`.sl[data-pkg="${CSS.escape(pkg)}"]`).forEach((el) => {
@@ -843,8 +885,14 @@
         });
       });
 
-      document.querySelector(".grid-stack").addEventListener("mouseover", (ev) => {
-        if (pinnedPkg) return;
+      const gridStack = document.querySelector(".grid-stack");
+
+      document.addEventListener("pointerdown", (ev) => {
+        lastPointerType = ev.pointerType || "mouse";
+      }, { passive: true });
+
+      gridStack.addEventListener("mouseover", (ev) => {
+        if (lastPointerType !== "mouse" || pinnedPkg) return;
         const sl = ev.target.closest(".sl");
         if (sl) {
           const arch = sl.closest(".arch-pane").dataset.arch;
@@ -852,15 +900,51 @@
         }
       });
 
-      document.querySelector(".grid-stack").addEventListener("mouseleave", () => {
-        if (!pinnedPkg) inspectPkg("", false);
+      gridStack.addEventListener("mouseleave", () => {
+        if (lastPointerType === "mouse" && !pinnedPkg) inspectPkg("", false);
       });
 
-      document.querySelector(".grid-stack").addEventListener("click", (ev) => {
+      gridStack.addEventListener("touchstart", (ev) => {
+        lastPointerType = "touch";
+        if (pinnedPkg) return;
+        const sl = ev.target.closest(".sl");
+        if (sl) {
+          const arch = sl.closest(".arch-pane").dataset.arch;
+          inspectPkg(sl.dataset.pkg, false, arch);
+        }
+      }, { passive: true });
+
+      gridStack.addEventListener("touchmove", (ev) => {
+        if (pinnedPkg || !ev.touches || ev.touches.length === 0) return;
+        const t = ev.touches[0];
+        const hit = document.elementFromPoint(t.clientX, t.clientY);
+        const sl = hit && hit.closest ? hit.closest(".sl") : null;
+        if (sl) {
+          const arch = sl.closest(".arch-pane").dataset.arch;
+          inspectPkg(sl.dataset.pkg, false, arch);
+        }
+      }, { passive: true });
+
+      crossState.addEventListener("click", (ev) => {
+        if (!pinnedPkg) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        pinnedPkg = "";
+        pinnedArch = "";
+        inspectPkg("", false);
+      });
+
+      gridStack.addEventListener("click", (ev) => {
         const sl = ev.target.closest(".sl");
         if (!sl) return;
-        pinnedPkg = sl.dataset.pkg;
-        pinnedArch = sl.closest(".arch-pane").dataset.arch;
+        const pkg = sl.dataset.pkg;
+        const arch = sl.closest(".arch-pane").dataset.arch;
+        const alreadyPinned = pinnedPkg === pkg && pinnedArch === arch;
+        if (lastPointerType !== "mouse" && sl.tagName === "A" && !alreadyPinned) {
+          ev.preventDefault();
+        }
+        pinnedPkg = pkg;
+        pinnedArch = arch;
         inspectPkg(pinnedPkg, true, pinnedArch);
       });
 
@@ -870,6 +954,13 @@
           saveStoredState();
         });
       });
+
+      const crosshairBoxEl = document.getElementById("crosshair");
+      if (crosshairBoxEl) {
+        crosshairBoxEl.addEventListener("toggle", () => {
+          saveStoredState();
+        });
+      }
 
       const issuesBoxEl = document.querySelector(".issues-box[data-block='issues']");
       if (issuesBoxEl) {
@@ -953,7 +1044,9 @@
           Object.entries(saved.openBlocks).forEach(([block, isOpen]) => {
             const el = block === "issues"
               ? issuesBoxEl
-              : document.querySelector(`.arch-pane[data-arch="${CSS.escape(block)}"]`);
+              : block === "crosshair"
+                ? crosshairBoxEl
+                : document.querySelector(`.arch-pane[data-arch="${CSS.escape(block)}"]`);
             if (el) el.open = isOpen;
           });
 
@@ -968,6 +1061,7 @@
         archControllers.forEach((ctrl) => VALID_KINDS.forEach((k) => ctrl.setKind(k, true)));
         syncGlobalButtons();
         document.querySelectorAll(".arch-pane, .issues-box").forEach((el) => { el.open = true; });
+        if (crosshairBoxEl) crosshairBoxEl.open = false;
         applyIssueFilter("all");
         applySort("issues");
         applyFilters();
@@ -987,7 +1081,6 @@
           ev.preventDefault();
           pinnedPkg = "";
           pinnedArch = "";
-          issueCursor = -1;
           if (qInput.value !== "") {
             qInput.value = "";
             applyFilters();
@@ -995,18 +1088,6 @@
           if (document.activeElement === qInput) qInput.blur();
           inspectPkg("", false);
           return;
-        }
-        if (document.activeElement === qInput || issuePkgs.length === 0) return;
-        if (ev.key === "j" || ev.key === "ArrowRight") {
-          issueCursor = (issueCursor + 1) % issuePkgs.length;
-          pinnedPkg = issuePkgs[issueCursor];
-          pinnedArch = "";
-          inspectPkg(pinnedPkg, true);
-        } else if (ev.key === "k" || ev.key === "ArrowLeft") {
-          issueCursor = (issueCursor - 1 + issuePkgs.length) % issuePkgs.length;
-          pinnedPkg = issuePkgs[issueCursor];
-          pinnedArch = "";
-          inspectPkg(pinnedPkg, true);
         }
       });
     })();

@@ -469,8 +469,13 @@ func checkTarget(
 			failures++
 		}
 
+		displayChannel := channel
+		if platform == "aarch64-darwin" && route.ChannelName != "" && channel != "master" {
+			displayChannel = route.ChannelName
+		}
+
 		results = append(results, CheckEntry{
-			Channel:  channel,
+			Channel:  displayChannel,
 			Platform: platform,
 			Package:  item.Name,
 			Status:   status,

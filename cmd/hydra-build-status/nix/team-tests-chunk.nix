@@ -37,14 +37,13 @@ let
     else
       let
         mRes = builtins.tryEval (val.meta.maintainers or [ ]);
+        mList =
+          if mRes.success then
+            (if builtins.isList mRes.value then mRes.value else [ mRes.value ])
+          else
+            [ ];
       in
-      mRes.success
-      && (
-        if builtins.isList mRes.value then
-          builtins.any (m: builtins.elem m teamMembers) mRes.value
-        else
-          builtins.elem mRes.value teamMembers
-      );
+      teamMembers != [ ] && builtins.all (m: builtins.elem m mList) teamMembers;
 
   skipTestAttrs = {
     allDrivers = true;

@@ -4,7 +4,7 @@ Daily Nixpkgs Hydra build status matrix for packages maintained by the `ngi` tea
 
 ## Coverage
 
-- **Channels**: `master`, `nixos-unstable`, `nixos-26.11`, `nixos-26.05` (automatically skipped via `CheckEOL` once retired on Hydra)
+- **Channels**: `master`, `nixos-unstable`, plus active `nixos-YY.MM` releases auto-discovered from Hydra and `channels.nixos.org`
 - **Architectures**: `x86_64-linux`, `aarch64-linux`, `aarch64-darwin` (`x86_64-darwin` ignored)
 - **Lookup strategy**:
   1. Stream `channels.nixos.org/<channel>/store-paths.xz` via `github.com/mholt/archives`

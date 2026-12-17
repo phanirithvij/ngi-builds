@@ -141,7 +141,7 @@ func parseFlags() Config {
 	flag.StringVar(&fileFlag, "file", "", "Path to pre-generated packages JSON file")
 	flag.StringVar(&fileShort, "f", "", "Path to packages JSON file (shorthand)")
 
-	flag.StringVar(&channelsFlag, "channels", "master,nixos-unstable,nixos-26.11,nixos-26.05", "Comma-separated channels to check")
+	flag.StringVar(&channelsFlag, "channels", "master,nixos-unstable,auto", "Comma-separated channels to check ('auto' discovers active nixos-YY.MM releases from Hydra)")
 	flag.StringVar(&platformsFlag, "platforms", strings.Join(defaultPlatforms, ","), "Comma-separated platforms (x86_64-darwin is always ignored)")
 	flag.StringVar(&platformsShort, "p", "", "Comma-separated platforms (shorthand)")
 
@@ -304,7 +304,7 @@ func runSingleFile(ctx context.Context, cfg Config, cache *CacheLookup, hydra *H
 }
 
 func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hydra *HydraClient) ([]CheckEntry, error) {
-	targets, err := selectChannels(cfg.Channels)
+	targets, err := resolveChannels(ctx, cache.client, cfg.HydraURL, cfg.ChannelsURL, cfg.UserAgent, cfg.Channels, cfg.Verbose)
 	if err != nil {
 		return nil, err
 	}

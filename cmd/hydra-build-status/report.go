@@ -109,9 +109,41 @@ func severityRank(kind string) int {
 	}
 }
 
+func sortChannels(seen map[string]bool) []string {
+	channels := make([]string, 0, len(seen))
+	for ch := range seen {
+		channels = append(channels, ch)
+	}
+	channelRank := func(ch string) (group int, ver int) {
+		switch ch {
+		case "master":
+			return 0, 0
+		case "nixos-unstable":
+			return 1, 0
+		}
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(ch, "nixos-"), "nixpkgs-")
+		trimmed = strings.TrimSuffix(trimmed, "-darwin")
+		if v, ok := parseReleaseVersion(trimmed); ok {
+			return 2, v
+		}
+		return 3, 0
+	}
+	sort.Slice(channels, func(i, j int) bool {
+		gi, vi := channelRank(channels[i])
+		gj, vj := channelRank(channels[j])
+		if gi != gj {
+			return gi < gj
+		}
+		if vi != vj {
+			return vi > vj
+		}
+		return channels[i] < channels[j]
+	})
+	return channels
+}
+
 // buildReportView pivots flat CheckEntry records into one package x channel grid per architecture.
 func buildReportView(title string, entries []CheckEntry) ReportView {
-	channelOrder := []string{"master", "nixos-unstable", "nixos-26.11", "nixos-26.05"}
 	archOrder := []string{"x86_64-linux", "aarch64-linux", "aarch64-darwin"}
 
 	seenChannels := make(map[string]bool)
@@ -138,17 +170,7 @@ func buildReportView(title string, entries []CheckEntry) ReportView {
 		pkgsByArch[e.Platform][e.Package] = true
 	}
 
-	var channels []string
-	for _, ch := range channelOrder {
-		if seenChannels[ch] {
-			channels = append(channels, ch)
-		}
-	}
-	for ch := range seenChannels {
-		if !slices.Contains(channels, ch) {
-			channels = append(channels, ch)
-		}
-	}
+	channels := sortChannels(seenChannels)
 
 	var archs []string
 	for _, a := range archOrder {
@@ -374,7 +396,7 @@ func runReportSubcommand(args []string) int {
 
 	fs.StringVar(&team, "team", "", "Nixpkgs team to evaluate live if -in is not provided")
 	fs.StringVar(&pkgsFile, "file", "", "Pre-generated packages JSON file if -in is not provided")
-	fs.StringVar(&channelsFlag, "channels", "master,nixos-unstable,nixos-26.11,nixos-26.05", "Comma-separated channels to check")
+	fs.StringVar(&channelsFlag, "channels", "master,nixos-unstable,auto", "Comma-separated channels to check ('auto' discovers active nixos-YY.MM releases from Hydra)")
 	fs.StringVar(&platformsFlag, "platforms", strings.Join(defaultPlatforms, ","), "Comma-separated platforms (x86_64-darwin is always ignored)")
 	fs.StringVar(&userAgent, "user-agent", defaultUserAgent, "HTTP User-Agent string")
 	fs.StringVar(&channelsURL, "channels-url", defaultChannelsURL, "Base URL for NixOS channels store-paths.xz")

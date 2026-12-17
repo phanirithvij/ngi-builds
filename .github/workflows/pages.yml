@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
   pages: write
   id-token: write
@@ -126,10 +127,33 @@ jobs:
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Upload Pages artifact
+        id: upload_pages
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
+          name: github-pages-${{ github.run_attempt }}
           path: "dist"
+          include-hidden-files: true
+
+      - name: Wait for Pages artifact index
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_ID: ${{ steps.upload_pages.outputs.artifact_id }}
+          ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+        run: |
+          for i in $(seq 1 20); do
+            found=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?name=${ARTIFACT_NAME}" \
+              --jq "[.artifacts[] | select((.id | tostring) == \"${ARTIFACT_ID}\")] | length" 2>/dev/null || echo 0)
+            if [ "${found:-0}" -ge 1 ]; then
+              echo "Artifact ${ARTIFACT_NAME} (${ARTIFACT_ID}) visible on attempt ${i}"
+              sleep 5
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Proceeding after wait timeout"
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

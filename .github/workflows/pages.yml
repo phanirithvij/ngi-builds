@@ -1,0 +1,62 @@
+name: Deploy Build Matrix to GitHub Pages
+
+on:
+  schedule:
+    # Daily at 04:15 UTC
+    - cron: "15 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+env:
+  NIX_CONFIG: "access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}"
+  USER_AGENT: "${{ vars.HYDRA_USER_AGENT || 'hydra-build-status.py; Nix Geospatial team; Ivan Mincik (@imincik)' }}"
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31.10.6
+
+      - name: Build hydra-build-status
+        run: nix build .#hydra-build-status
+
+      - name: Generate static build matrix
+        run: |
+          ./result/bin/hydra-build-status report \
+            --team ngi \
+            --eval-workers 2 \
+            --user-agent "$USER_AGENT" \
+            --verbose \
+            -out dist/index.html
+          touch dist/.nojekyll
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: "dist"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0

@@ -20,12 +20,11 @@ env:
   USER_AGENT: "${{ vars.HYDRA_USER_AGENT || 'ngi-builds (+https://github.com/phanirithvij/ngi-builds)' }}"
 
 jobs:
-  build-and-deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  discover:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
 
     steps:
       - name: Checkout
@@ -37,16 +36,90 @@ jobs:
         uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31.10.6
 
       - name: Build hydra-build-status
-        run: nix build .#hydra-build-status
-
-      - name: Generate static build matrix
         run: |
-          ./result/bin/hydra-build-status report \
+          nix build .#hydra-build-status
+          mkdir -p bin
+          cp -L ./result/bin/hydra-build-status bin/hydra-build-status
+
+      - name: Discover active channel/platform matrix
+        id: discover
+        run: |
+          matrix="$(./bin/hydra-build-status discover --user-agent "$USER_AGENT" --verbose)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: hydra-build-status-bin
+          path: bin/hydra-build-status
+          retention-days: 1
+
+  eval:
+    needs: discover
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+    name: Eval ${{ matrix.channel }} (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Install Nix
+        uses: cachix/install-nix-action@8aa03977d8d733052d78f4e008a241fd1dbf36b3 # v31.10.6
+
+      - name: Download binary artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: hydra-build-status-bin
+          path: bin
+
+      - name: Evaluate and check status
+        run: |
+          chmod +x bin/hydra-build-status
+          ./bin/hydra-build-status \
             --team ngi \
-            --eval-workers 1 \
-            --user-agent "$USER_AGENT" \
+            --channels "${{ matrix.channel }}" \
+            --platforms "${{ matrix.platform }}" \
+            --hydra-interval 4s \
+            --allow-failures \
             --verbose \
-            -out dist/index.html
+            --format json \
+            --json-out status.json \
+            >/dev/null
+
+      - name: Upload channel status JSON
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: status-${{ matrix.channel }}-${{ matrix.platform }}
+          path: status.json
+          retention-days: 1
+
+  deploy:
+    needs: [discover, eval]
+    if: ${{ !cancelled() && needs.discover.result == 'success' && needs.eval.result != 'skipped' }}
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Download binary artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: hydra-build-status-bin
+          path: bin
+
+      - name: Download all channel status JSONs
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: status-*
+          path: artifacts
+
+      - name: Render static build matrix
+        run: |
+          chmod +x bin/hydra-build-status
+          ./bin/hydra-build-status report -in-dir artifacts -out dist/index.html
           touch dist/.nojekyll
 
       - name: Setup GitHub Pages

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"html/template"
+	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -386,6 +387,7 @@ func runReportSubcommand(args []string) int {
 
 	var (
 		inFile        string
+		inDir         string
 		outFile       string
 		jsonOut       string
 		title         string
@@ -406,6 +408,7 @@ func runReportSubcommand(args []string) int {
 	)
 
 	fs.StringVar(&inFile, "in", "", "Existing JSON results file produced by `hydra-build-status --format json`")
+	fs.StringVar(&inDir, "in-dir", "", "Directory of JSON results files to merge recursively")
 	fs.StringVar(&outFile, "out", "dist/index.html", "Output HTML file path")
 	fs.StringVar(&jsonOut, "json-out", "", "Optional path to also write raw JSON entries when running live checks")
 	fs.StringVar(&title, "title", "NGI · Nixpkgs Hydra Build Matrix", "Dashboard page title")
@@ -428,19 +431,63 @@ func runReportSubcommand(args []string) int {
 	_ = fs.Parse(args)
 
 	var entries []CheckEntry
-	if inFile != "" {
-		data, err := os.ReadFile(inFile)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error reading %s: %v\n", inFile, err)
-			return 2
+	if inFile != "" || inDir != "" {
+		if inFile != "" {
+			data, err := os.ReadFile(inFile)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error reading %s: %v\n", inFile, err)
+				return 2
+			}
+			var part []CheckEntry
+			if err := json.Unmarshal(data, &part); err != nil {
+				fmt.Fprintf(os.Stderr, "Error parsing %s: %v\n", inFile, err)
+				return 2
+			}
+			entries = append(entries, part...)
 		}
-		if err := json.Unmarshal(data, &entries); err != nil {
-			fmt.Fprintf(os.Stderr, "Error parsing %s: %v\n", inFile, err)
-			return 2
+		if inDir != "" {
+			var files []string
+			err := filepath.WalkDir(inDir, func(path string, d iofs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if !d.IsDir() && strings.HasSuffix(d.Name(), ".json") {
+					files = append(files, path)
+				}
+				return nil
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error scanning %s: %v\n", inDir, err)
+				return 2
+			}
+			sort.Strings(files)
+			for _, path := range files {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "Error reading %s: %v\n", path, err)
+					return 2
+				}
+				var part []CheckEntry
+				if err := json.Unmarshal(data, &part); err != nil {
+					fmt.Fprintf(os.Stderr, "Error parsing %s: %v\n", path, err)
+					return 2
+				}
+				entries = append(entries, part...)
+			}
+			if len(files) == 0 {
+				fmt.Fprintf(os.Stderr, "Error: no .json files found in %s\n", inDir)
+				return 2
+			}
+		}
+		if jsonOut != "" {
+			if err := writeJSONFile(jsonOut, entries); err != nil {
+				fmt.Fprintf(os.Stderr, "Error writing JSON: %v\n", err)
+				return 2
+			}
 		}
 	} else {
 		if team == "" && pkgsFile == "" {
-			fmt.Fprintln(os.Stderr, "Error: `report` requires either -in <results.json>, --team <name>, or --file <packages.json>.")
+			fmt.Fprintln(os.Stderr, "Error: `report` requires -in <results.json>, -in-dir <dir>, --team <name>, or --file <packages.json>.")
 			fs.Usage()
 			return 2
 		}

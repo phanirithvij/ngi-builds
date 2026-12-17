@@ -217,9 +217,80 @@ func parseFlags() Config {
 	}
 }
 
+func runDiscoverSubcommand(args []string) int {
+	fs := flag.NewFlagSet("discover", flag.ExitOnError)
+
+	var (
+		channelsFlag  string
+		platformsFlag string
+		userAgent     string
+		channelsURL   string
+		hydraURL      string
+		verbose       bool
+	)
+
+	fs.StringVar(&channelsFlag, "channels", "master,nixos-unstable,auto", "Comma-separated channels ('auto' discovers active nixos-YY.MM releases from Hydra)")
+	fs.StringVar(&platformsFlag, "platforms", strings.Join(defaultPlatforms, ","), "Comma-separated platforms (x86_64-darwin is always ignored)")
+	fs.StringVar(&userAgent, "user-agent", defaultUserAgent, "HTTP User-Agent string")
+	fs.StringVar(&channelsURL, "channels-url", defaultChannelsURL, "Base URL for NixOS channels")
+	fs.StringVar(&hydraURL, "hydra-url", defaultHydraURL, "Hydra base URL")
+	fs.BoolVar(&verbose, "verbose", false, "Print discovery details to stderr")
+	_ = fs.Parse(args)
+
+	ctx := context.Background()
+	cache := newCacheLookup(strings.TrimRight(channelsURL, "/"), defaultCacheURL, userAgent, 4)
+	targets, err := resolveChannels(ctx, cache.client, strings.TrimRight(hydraURL, "/"), strings.TrimRight(channelsURL, "/"), userAgent, splitCSV(channelsFlag, false), verbose)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 2
+	}
+
+	type matrixItem struct {
+		Channel  string `json:"channel"`
+		Platform string `json:"platform"`
+	}
+	var items []matrixItem
+	for _, target := range targets {
+		for _, arch := range splitCSV(platformsFlag, true) {
+			route, ok := target.Routes[arch]
+			if !ok {
+				continue
+			}
+			if route.CheckEOL {
+				active, reason := isJobsetActive(ctx, cache.client, strings.TrimRight(hydraURL, "/"), route.HydraProject, route.HydraJobset, userAgent)
+				if !active {
+					if verbose {
+						fmt.Fprintf(os.Stderr, "Skipping %s (%s): %s\n", target.Name, arch, reason)
+					}
+					continue
+				}
+			}
+			items = append(items, matrixItem{
+				Channel:  target.Name,
+				Platform: arch,
+			})
+		}
+	}
+
+	payload := struct {
+		Include []matrixItem `json:"include"`
+	}{Include: items}
+	enc := json.NewEncoder(os.Stdout)
+	if err := enc.Encode(payload); err != nil {
+		fmt.Fprintf(os.Stderr, "Error encoding matrix JSON: %v\n", err)
+		return 2
+	}
+	return 0
+}
+
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "report" {
-		os.Exit(runReportSubcommand(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "report":
+			os.Exit(runReportSubcommand(os.Args[2:]))
+		case "discover":
+			os.Exit(runDiscoverSubcommand(os.Args[2:]))
+		}
 	}
 
 	cfg := parseFlags()

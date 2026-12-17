@@ -316,9 +316,13 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 		source  string
 	}
 
+	type evalKey struct {
+		source string
+		arch   string
+	}
+
 	var plan []plannedRoute
-	neededSystemsBySource := make(map[string][]string)
-	sourceNeedsTests := make(map[string]bool)
+	evalJobs := make(map[evalKey]bool) // value: includeTests
 
 	for _, target := range targets {
 		for _, arch := range cfg.Platforms {
@@ -350,41 +354,41 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 				route:   route,
 				source:  src,
 			})
-			if !slices.Contains(neededSystemsBySource[src], arch) {
-				neededSystemsBySource[src] = append(neededSystemsBySource[src], arch)
-			}
+			key := evalKey{source: src, arch: arch}
 			if route.HydraProject == "nixos" {
-				sourceNeedsTests[src] = true
+				evalJobs[key] = true
+			} else if _, exists := evalJobs[key]; !exists {
+				evalJobs[key] = false
 			}
 		}
 	}
 
-	// Evaluate all distinct nixpkgs sources with bounded concurrency.
-	evalResults := make(map[string][]PackageItem)
+	// Evaluate each distinct (nixpkgs source, system) in its own process so peak heap stays bounded.
+	evalResults := make(map[evalKey][]PackageItem)
 	var evalMu sync.Mutex
 	var evalErr error
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, cfg.EvalWorkers)
 
-	for src, systems := range neededSystemsBySource {
+	for jobKey, includeTests := range evalJobs {
 		wg.Add(1)
-		go func(source string, syss []string, includeTests bool) {
+		go func(k evalKey, withTests bool) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
 			if cfg.Verbose {
-				fmt.Fprintf(os.Stderr, "[eval] team=%s systems=%v tests=%v source=%s\n", cfg.Team, syss, includeTests, source)
+				fmt.Fprintf(os.Stderr, "[eval] team=%s system=%s tests=%v source=%s\n", cfg.Team, k.arch, withTests, k.source)
 			}
-			items, err := evaluateTeamPackages(ctx, source, cfg.Team, syss, cfg.ShowBroken, includeTests)
+			items, err := evaluateTeamPackages(ctx, k.source, cfg.Team, []string{k.arch}, cfg.ShowBroken, withTests)
 			evalMu.Lock()
 			if err != nil && evalErr == nil {
 				evalErr = err
 			} else if err == nil {
-				evalResults[source] = items
+				evalResults[k] = items
 			}
 			evalMu.Unlock()
-		}(src, systems, sourceNeedsTests[src])
+		}(jobKey, includeTests)
 	}
 	wg.Wait()
 	if evalErr != nil {
@@ -394,7 +398,7 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 	// Run cache + Hydra verification per planned (channel, arch).
 	var entries []CheckEntry
 	for _, step := range plan {
-		items := packagesForEvaluatedPlatform(evalResults[step.source], step.arch)
+		items := evalResults[evalKey{source: step.source, arch: step.arch}]
 		res := checkTarget(ctx, cfg, cache, hydra, step.channel, step.arch, step.route, items)
 		entries = append(entries, res...)
 	}

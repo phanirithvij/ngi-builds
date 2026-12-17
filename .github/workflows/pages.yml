@@ -25,7 +25,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -43,7 +43,7 @@ jobs:
         run: |
           ./result/bin/hydra-build-status report \
             --team ngi \
-            --eval-workers 2 \
+            --eval-workers 1 \
             --user-agent "$USER_AGENT" \
             --verbose \
             -out dist/index.html

@@ -161,7 +161,7 @@ func parseFlags() Config {
 	flag.BoolVar(&noCacheFlag, "no-cache", false, "Skip store-paths.xz and narinfo checks; query Hydra directly")
 	flag.BoolVar(&cacheOnlyFlag, "cache-only", false, "Only check store-paths.xz and narinfo; never query Hydra")
 	flag.IntVar(&workersFlag, "workers", 16, "Concurrency for narinfo HEAD checks")
-	flag.IntVar(&evalWorkersFlag, "eval-workers", 2, "Concurrency for nix eval across channels")
+	flag.IntVar(&evalWorkersFlag, "eval-workers", 3, "Concurrency for nix eval processes (across channels and test chunks)")
 	flag.DurationVar(&hydraIntervalFlag, "hydra-interval", time.Second, "Minimum interval between Hydra requests")
 	flag.StringVar(&formatFlag, "format", "markdown", "Output format: markdown, json, or html")
 	flag.StringVar(&htmlOutFlag, "html-out", "", "Optional path to also write rendered HTML dashboard")
@@ -434,24 +434,22 @@ func runTeamMultiChannel(ctx context.Context, cfg Config, cache *CacheLookup, hy
 		}
 	}
 
-	// Evaluate each distinct (nixpkgs source, system) in its own process so peak heap stays bounded.
+	// Evaluate each distinct (nixpkgs source, system) and bound total concurrent nix eval processes via nixSem.
 	evalResults := make(map[evalKey][]PackageItem)
 	var evalMu sync.Mutex
 	var evalErr error
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, cfg.EvalWorkers)
+	nixSem := make(chan struct{}, max(1, cfg.EvalWorkers))
 
 	for jobKey, includeTests := range evalJobs {
 		wg.Add(1)
 		go func(k evalKey, withTests bool) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
 
 			if cfg.Verbose {
 				fmt.Fprintf(os.Stderr, "[eval] team=%s system=%s tests=%v source=%s\n", cfg.Team, k.arch, withTests, k.source)
 			}
-			items, err := evaluateTeamPackages(ctx, k.source, cfg.Team, []string{k.arch}, cfg.ShowBroken, withTests)
+			items, err := evaluateTeamPackages(ctx, k.source, cfg.Team, []string{k.arch}, cfg.ShowBroken, withTests, nixSem)
 			evalMu.Lock()
 			if err != nil && evalErr == nil {
 				evalErr = err

@@ -432,7 +432,7 @@ func runReportSubcommand(args []string) int {
 	fs.StringVar(&cacheURL, "cache-url", defaultCacheURL, "Nix binary cache URL")
 	fs.StringVar(&hydraURL, "hydra-url", defaultHydraURL, "Hydra base URL")
 	fs.IntVar(&workers, "workers", 16, "Concurrency for narinfo HEAD checks")
-	fs.IntVar(&evalWorkers, "eval-workers", 2, "Concurrency for nix eval across channels")
+	fs.IntVar(&evalWorkers, "eval-workers", 3, "Concurrency for nix eval processes (across channels and test chunks)")
 	fs.DurationVar(&hydraInterval, "hydra-interval", time.Second, "Minimum interval between Hydra requests")
 	fs.BoolVar(&showBroken, "show-broken", false, "Include meta.broken packages during --team evaluation")
 	fs.BoolVar(&verbose, "verbose", false, "Print progress details to stderr")

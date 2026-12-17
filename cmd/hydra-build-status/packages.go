@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 //go:embed nix/*.nix
@@ -93,7 +94,16 @@ func writeEmbeddedNixDir() (string, error) {
 	return tmpDir, nil
 }
 
-func runNixEvalJSON(ctx context.Context, scriptName, attr string, args []string, out any) (string, error) {
+func runNixEvalJSON(ctx context.Context, nixSem chan struct{}, scriptName, attr string, args []string, out any) (string, error) {
+	if nixSem != nil {
+		select {
+		case nixSem <- struct{}{}:
+			defer func() { <-nixSem }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+
 	tmpDir, err := writeEmbeddedNixDir()
 	if err != nil {
 		return "", err
@@ -117,7 +127,7 @@ func runNixEvalJSON(ctx context.Context, scriptName, attr string, args []string,
 
 // evaluateTeamPackages runs `nix eval` against source (URL or local nixpkgs path)
 // and returns matching packages (and optionally chunked NixOS tests) + store paths.
-func evaluateTeamPackages(ctx context.Context, source, team string, systems []string, showBroken, includeTests bool) ([]PackageItem, error) {
+func evaluateTeamPackages(ctx context.Context, source, team string, systems []string, showBroken, includeTests bool, nixSem chan struct{}) ([]PackageItem, error) {
 	if len(systems) == 0 {
 		return nil, nil
 	}
@@ -135,7 +145,7 @@ func evaluateTeamPackages(ctx context.Context, source, team string, systems []st
 	}
 
 	var items []PackageItem
-	stderr, err := runNixEvalJSON(ctx, "team-packages.nix", "packages", []string{
+	stderr, err := runNixEvalJSON(ctx, nixSem, "team-packages.nix", "packages", []string{
 		"--argstr", "source", source,
 		"--argstr", "team", team,
 		"--argstr", "systemsJson", string(sysJSON),
@@ -150,7 +160,7 @@ func evaluateTeamPackages(ctx context.Context, source, team string, systems []st
 		for _, item := range items {
 			teamPkgNames[item.Name] = true
 		}
-		testItems, testErr := evaluateTeamTestsChunked(ctx, source, team, systems, showBroken, teamPkgNames)
+		testItems, testErr := evaluateTeamTestsChunked(ctx, source, team, systems, showBroken, teamPkgNames, nixSem)
 		if testErr != nil {
 			fmt.Fprintf(os.Stderr, "[eval] warning: nixosTests discovery failed for %s: %v\n", source, testErr)
 		} else {
@@ -162,10 +172,10 @@ func evaluateTeamPackages(ctx context.Context, source, team string, systems []st
 }
 
 // evaluateTeamTestsChunked evaluates pkgs.nixosTests in bounded top-level key chunks
-// so each `nix eval` process stays well within 16 GiB RAM runners.
-func evaluateTeamTestsChunked(ctx context.Context, source, team string, systems []string, showBroken bool, teamPkgNames map[string]bool) ([]PackageItem, error) {
+// gated by nixSem so concurrent `nix eval` processes stay well within 16 GiB RAM runners.
+func evaluateTeamTestsChunked(ctx context.Context, source, team string, systems []string, showBroken bool, teamPkgNames map[string]bool, nixSem chan struct{}) ([]PackageItem, error) {
 	var allKeys []string
-	stderr, err := runNixEvalJSON(ctx, "list-test-keys.nix", "keys", []string{
+	stderr, err := runNixEvalJSON(ctx, nixSem, "list-test-keys.nix", "keys", []string{
 		"--argstr", "source", source,
 		"--argstr", "system", systems[0],
 	}, &allKeys)
@@ -185,61 +195,83 @@ func evaluateTeamTestsChunked(ctx context.Context, source, team string, systems 
 		showBrokenNix = "true"
 	}
 
-	const chunkSize = 80
+	const chunkSize = 40
 	const maxSkipRetries = 10
-	var allTests []PackageItem
 
+	type chunkRange struct {
+		start int
+		end   int
+	}
+	var ranges []chunkRange
 	for start := 0; start < len(allKeys); start += chunkSize {
-		end := min(start+chunkSize, len(allKeys))
-		chunk := allKeys[start:end]
-		keysJSON, err := json.Marshal(chunk)
-		if err != nil {
-			return nil, err
-		}
+		ranges = append(ranges, chunkRange{start: start, end: min(start+chunkSize, len(allKeys))})
+	}
 
-		skipTests := []string{}
-		var chunkItems []PackageItem
-		var chunkErr error
-		var brokenTeamTests []PackageItem
+	chunkResults := make([][]PackageItem, len(ranges))
+	var wg sync.WaitGroup
+	for idx, r := range ranges {
+		wg.Add(1)
+		go func(slot int, start, end int) {
+			defer wg.Done()
+			chunk := allKeys[start:end]
+			keysJSON, err := json.Marshal(chunk)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[eval] warning: marshaling nixosTests chunk [%d:%d] failed: %v\n", start, end, err)
+				return
+			}
 
-		for attempt := 0; attempt <= maxSkipRetries; attempt++ {
-			skipJSON, _ := json.Marshal(skipTests)
-			var errText string
-			errText, chunkErr = runNixEvalJSON(ctx, "team-tests-chunk.nix", "tests", []string{
-				"--argstr", "source", source,
-				"--argstr", "team", team,
-				"--argstr", "systemsJson", string(sysJSON),
-				"--arg", "showBroken", showBrokenNix,
-				"--argstr", "keysJson", string(keysJSON),
-				"--argstr", "skipTestsJson", string(skipJSON),
-			}, &chunkItems)
-			if chunkErr == nil {
+			skipTests := []string{}
+			var chunkItems []PackageItem
+			var chunkErr error
+			var brokenTeamTests []PackageItem
+
+			for attempt := 0; attempt <= maxSkipRetries; attempt++ {
+				skipJSON, _ := json.Marshal(skipTests)
+				var errText string
+				errText, chunkErr = runNixEvalJSON(ctx, nixSem, "team-tests-chunk.nix", "tests", []string{
+					"--argstr", "source", source,
+					"--argstr", "team", team,
+					"--argstr", "systemsJson", string(sysJSON),
+					"--arg", "showBroken", showBrokenNix,
+					"--argstr", "keysJson", string(keysJSON),
+					"--argstr", "skipTestsJson", string(skipJSON),
+				}, &chunkItems)
+				if chunkErr == nil {
+					break
+				}
+				if brokenAttr := extractBrokenTestAttr(errText); brokenAttr != "" && !slices.Contains(skipTests, brokenAttr) {
+					if isBrokenTestOwnedByTeam(team, brokenAttr, errText, teamPkgNames) {
+						fmt.Fprintf(os.Stderr, "[eval] nixosTests.%s belongs to team %s and failed eval; recording Eval failed\n", brokenAttr, team)
+						for _, sys := range systems {
+							brokenTeamTests = append(brokenTeamTests, PackageItem{
+								Name:       "nixosTests." + brokenAttr,
+								System:     sys,
+								EvalFailed: true,
+								IsTest:     true,
+							})
+						}
+					} else {
+						fmt.Fprintf(os.Stderr, "[eval] skipping unrelated broken nixosTests.%s in %s and retrying chunk [%d:%d]\n", brokenAttr, source, start, end)
+					}
+					skipTests = append(skipTests, brokenAttr)
+					continue
+				}
+				fmt.Fprintf(os.Stderr, "[eval] warning: skipping nixosTests chunk [%d:%d] in %s: %v\n%s\n", start, end, source, chunkErr, errText)
+				chunkItems = nil
 				break
 			}
-			if brokenAttr := extractBrokenTestAttr(errText); brokenAttr != "" && !slices.Contains(skipTests, brokenAttr) {
-				if isBrokenTestOwnedByTeam(team, brokenAttr, errText, teamPkgNames) {
-					fmt.Fprintf(os.Stderr, "[eval] nixosTests.%s belongs to team %s and failed eval; recording Eval failed\n", brokenAttr, team)
-					for _, sys := range systems {
-						brokenTeamTests = append(brokenTeamTests, PackageItem{
-							Name:       "nixosTests." + brokenAttr,
-							System:     sys,
-							EvalFailed: true,
-							IsTest:     true,
-						})
-					}
-				} else {
-					fmt.Fprintf(os.Stderr, "[eval] skipping unrelated broken nixosTests.%s in %s and retrying chunk [%d:%d]\n", brokenAttr, source, start, end)
-				}
-				skipTests = append(skipTests, brokenAttr)
-				continue
-			}
-			fmt.Fprintf(os.Stderr, "[eval] warning: skipping nixosTests chunk [%d:%d] in %s: %v\n%s\n", start, end, source, chunkErr, errText)
-			chunkItems = nil
-			break
-		}
 
-		allTests = append(allTests, brokenTeamTests...)
-		allTests = append(allTests, chunkItems...)
+			combined := make([]PackageItem, 0, len(brokenTeamTests)+len(chunkItems))
+			combined = append(combined, brokenTeamTests...)
+			combined = append(combined, chunkItems...)
+			chunkResults[slot] = combined
+		}(idx, r.start, r.end)
+	}
+	wg.Wait()
+
+	var allTests []PackageItem
+	for _, part := range chunkResults {
+		allTests = append(allTests, part...)
 	}
 
 	return allTests, nil

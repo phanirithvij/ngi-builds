@@ -412,6 +412,7 @@ func runReportSubcommand(args []string) int {
 		workers       int
 		evalWorkers   int
 		hydraInterval time.Duration
+		jobTimeout    time.Duration
 		showBroken    bool
 		verbose       bool
 		sources       stringListFlag
@@ -434,6 +435,7 @@ func runReportSubcommand(args []string) int {
 	fs.IntVar(&workers, "workers", 16, "Concurrency for narinfo HEAD checks")
 	fs.IntVar(&evalWorkers, "eval-workers", 3, "Concurrency for nix eval processes (across channels and test chunks)")
 	fs.DurationVar(&hydraInterval, "hydra-interval", time.Second, "Minimum interval between Hydra requests")
+	fs.DurationVar(&jobTimeout, "job-timeout", 30*time.Minute, "Strict overall timeout per run (0 disables)")
 	fs.BoolVar(&showBroken, "show-broken", false, "Include meta.broken packages during --team evaluation")
 	fs.BoolVar(&verbose, "verbose", false, "Print progress details to stderr")
 	fs.Var(&sources, "source", "Override nixpkgs source for a channel, e.g. --source master=/path/to/nixpkgs")
@@ -517,11 +519,17 @@ func runReportSubcommand(args []string) int {
 			Workers:       workers,
 			EvalWorkers:   max(1, evalWorkers),
 			HydraInterval: hydraInterval,
+			JobTimeout:    jobTimeout,
 			Verbose:       verbose,
 			SourceMap:     parseSourceOverrides(sources),
 		}
 
 		ctx := context.Background()
+		if cfg.JobTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, cfg.JobTimeout)
+			defer cancel()
+		}
 		cache := newCacheLookup(cfg.ChannelsURL, cfg.CacheURL, cfg.UserAgent, cfg.Workers)
 		hydra := newHydraClient(cfg.HydraURL, cfg.UserAgent, cfg.HydraInterval)
 

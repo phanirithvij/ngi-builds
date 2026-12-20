@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestResolveChannelsAutoDiscovery(t *testing.T) {
@@ -137,5 +138,96 @@ func TestNixExprParse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s parse failed: %v\n%s", path, err, string(out))
 		}
+	}
+}
+
+func TestHydraRetryRecoveryAndNoCircuitBreakerLockout(t *testing.T) {
+	counts := make(map[string]int)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		counts[r.URL.Path]++
+		n := counts[r.URL.Path]
+		switch r.URL.Path {
+		case "/job/nixpkgs/unstable/pkg1.x86_64-linux/all":
+			if n == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if n == 2 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(`<img class="build-status" alt="Succeeded" />`))
+		case "/job/nixpkgs/unstable/badpkg.x86_64-linux/all":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/job/nixpkgs/unstable/pkg2.x86_64-linux/all":
+			_, _ = w.Write([]byte(`<img class="build-status" alt="Succeeded" />`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	h := newHydraClient(srv.URL, "test-ua", 2*time.Millisecond)
+	h.baseBackoff = 5 * time.Millisecond
+	h.maxBackoff = 20 * time.Millisecond
+	h.maxInterval = 15 * time.Millisecond
+	h.jitterMax = 2 * time.Millisecond
+	h.maxAttempts = 4
+
+	ctx := context.Background()
+	if st, _ := h.QueryBuildStatus(ctx, "nixpkgs", "unstable", "", "pkg1", "x86_64-linux"); st != "Succeeded" {
+		t.Fatalf("pkg1 status = %q, want Succeeded after transient 503/502 retries", st)
+	}
+	if st, _ := h.QueryBuildStatus(ctx, "nixpkgs", "unstable", "", "badpkg", "x86_64-linux"); st != "Hydra Error (Throttled)" {
+		t.Fatalf("badpkg status = %q, want Hydra Error (Throttled)", st)
+	}
+	if got := counts["/job/nixpkgs/unstable/badpkg.x86_64-linux/all"]; got != 4 {
+		t.Fatalf("badpkg attempt count = %d, want 4", got)
+	}
+	if st, _ := h.QueryBuildStatus(ctx, "nixpkgs", "unstable", "", "pkg2", "x86_64-linux"); st != "Succeeded" {
+		t.Fatalf("pkg2 status = %q, want Succeeded (must not permanently open circuit breaker)", st)
+	}
+}
+
+func TestHydraStrictJobTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	h := newHydraClient(srv.URL, "test-ua", 0)
+	h.baseBackoff = 5 * time.Second
+	h.maxBackoff = 30 * time.Second
+	h.jitterMax = 0
+	h.maxAttempts = 6
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	cfg := Config{
+		HydraURL: srv.URL,
+		NoCache:  true,
+	}
+	route := PlatformRoute{
+		HydraProject: "nixpkgs",
+		HydraJobset:  "unstable",
+		JobPrefix:    "",
+	}
+	start := time.Now()
+	entries := checkTarget(ctx, cfg, nil, h, "master", "x86_64-linux", route, []PackageItem{
+		{Name: "slowpkg1", System: "x86_64-linux"},
+		{Name: "slowpkg2", System: "x86_64-linux"},
+	})
+	elapsed := time.Since(start)
+	if len(entries) != 2 {
+		t.Fatalf("got %d entries, want 2 complete entries", len(entries))
+	}
+	for _, e := range entries {
+		if e.Status != "Hydra Error (Throttled)" {
+			t.Fatalf("%s status = %q, want Hydra Error (Throttled)", e.Package, e.Status)
+		}
+	}
+	if elapsed > time.Second {
+		t.Fatalf("checkTarget took %s despite 40ms context deadline", elapsed)
 	}
 }

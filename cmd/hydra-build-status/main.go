@@ -43,6 +43,7 @@ type Config struct {
 	Workers       int
 	EvalWorkers   int
 	HydraInterval time.Duration
+	JobTimeout    time.Duration
 	Format        string
 	HTMLOut       string
 	JSONOut       string
@@ -128,6 +129,7 @@ func parseFlags() Config {
 		workersFlag       int
 		evalWorkersFlag   int
 		hydraIntervalFlag time.Duration
+		jobTimeoutFlag    time.Duration
 		formatFlag        string
 		htmlOutFlag       string
 		jsonOutFlag       string
@@ -163,6 +165,7 @@ func parseFlags() Config {
 	flag.IntVar(&workersFlag, "workers", 16, "Concurrency for narinfo HEAD checks")
 	flag.IntVar(&evalWorkersFlag, "eval-workers", 3, "Concurrency for nix eval processes (across channels and test chunks)")
 	flag.DurationVar(&hydraIntervalFlag, "hydra-interval", time.Second, "Minimum interval between Hydra requests")
+	flag.DurationVar(&jobTimeoutFlag, "job-timeout", 30*time.Minute, "Strict overall timeout per run (0 disables)")
 	flag.StringVar(&formatFlag, "format", "markdown", "Output format: markdown, json, or html")
 	flag.StringVar(&htmlOutFlag, "html-out", "", "Optional path to also write rendered HTML dashboard")
 	flag.StringVar(&jsonOutFlag, "json-out", "", "Optional path to also write raw JSON entries")
@@ -208,6 +211,7 @@ func parseFlags() Config {
 		Workers:       workersFlag,
 		EvalWorkers:   max(1, evalWorkersFlag),
 		HydraInterval: hydraIntervalFlag,
+		JobTimeout:    jobTimeoutFlag,
 		Format:        strings.ToLower(formatFlag),
 		HTMLOut:       htmlOutFlag,
 		JSONOut:       jsonOutFlag,
@@ -295,6 +299,11 @@ func main() {
 
 	cfg := parseFlags()
 	ctx := context.Background()
+	if cfg.JobTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cfg.JobTimeout)
+		defer cancel()
+	}
 
 	cache := newCacheLookup(cfg.ChannelsURL, cfg.CacheURL, cfg.UserAgent, cfg.Workers)
 	hydra := newHydraClient(cfg.HydraURL, cfg.UserAgent, cfg.HydraInterval)
@@ -514,22 +523,30 @@ func checkTarget(
 	results := make([]CheckEntry, 0, len(filtered))
 	hydraQueries := 0
 	failures := 0
+	deadlineWarned := false
 
 	for _, item := range filtered {
 		jobPrefix, jobAttr, _ := hydraJobTarget(route, item)
+		jobURL := fmt.Sprintf("%s/job/%s/%s/%s%s.%s/all",
+			cfg.HydraURL, route.HydraProject, route.HydraJobset, jobPrefix, jobAttr, platform)
 		var status, finalURL string
 
 		if item.EvalFailed {
 			status = "Eval failed"
-			finalURL = fmt.Sprintf("%s/job/%s/%s/%s%s.%s/all",
-				cfg.HydraURL, route.HydraProject, route.HydraJobset, jobPrefix, jobAttr, platform)
+			finalURL = jobURL
 		} else if narURL, ok := hits[item.Name]; ok {
 			status = "Succeeded"
 			finalURL = narURL
 		} else if cfg.CacheOnly {
 			status = "Not cached"
-			finalURL = fmt.Sprintf("%s/job/%s/%s/%s%s.%s/all",
-				cfg.HydraURL, route.HydraProject, route.HydraJobset, jobPrefix, jobAttr, platform)
+			finalURL = jobURL
+		} else if ctx.Err() != nil {
+			if !deadlineWarned {
+				fmt.Fprintf(os.Stderr, "WARNING: Run deadline reached (%v); marking remaining uncached entries as %s.\n", ctx.Err(), hydraThrottledStatus)
+				deadlineWarned = true
+			}
+			status = hydraThrottledStatus
+			finalURL = jobURL
 		} else {
 			hydraQueries++
 			status, finalURL = hydra.QueryBuildStatus(

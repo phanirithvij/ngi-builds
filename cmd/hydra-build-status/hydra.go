@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const defaultHydraURL = "https://hydra.nixos.org"
+const (
+	defaultHydraURL      = "https://hydra.nixos.org"
+	hydraThrottledStatus = "Hydra Error (Throttled)"
+)
 
 var (
 	statusImgRe = regexp.MustCompile(`<img[^>]+class=["']build-status["'][^>]*alt=["']([^"']+)["']|<img[^>]+alt=["']([^"']+)["'][^>]*class=["']build-status["']`)
@@ -29,17 +32,21 @@ var (
 )
 
 // HydraClient queries Hydra politely with a single-flight rate limiter,
-// Retry-After / exponential backoff on 429 & 503, and an automatic circuit breaker.
+// adaptive rate scaling, Retry-After / exponential backoff on transient errors
+// (never tripping a permanent global lockout), and strict context cancellation.
 type HydraClient struct {
-	client               *http.Client
-	hydraURL             string
-	userAgent            string
-	minInterval          time.Duration
-	lastRequest          time.Time
-	consecutiveFailures  int
-	circuitBreakerOpen   bool
-	circuitBreakerReason string
-	mu                   sync.Mutex
+	client       *http.Client
+	hydraURL     string
+	userAgent    string
+	baseInterval time.Duration
+	curInterval  time.Duration
+	baseBackoff  time.Duration
+	maxBackoff   time.Duration
+	maxInterval  time.Duration
+	jitterMax    time.Duration
+	maxAttempts  int
+	lastRequest  time.Time
+	mu           sync.Mutex
 }
 
 func newHydraClient(hydraURL, userAgent string, minInterval time.Duration) *HydraClient {
@@ -47,16 +54,35 @@ func newHydraClient(hydraURL, userAgent string, minInterval time.Duration) *Hydr
 		MaxIdleConns:        4,
 		MaxIdleConnsPerHost: 2,
 		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
 	}
 	return &HydraClient{
 		client: &http.Client{
 			Transport: transport,
-			Timeout:   20 * time.Second,
+			Timeout:   45 * time.Second,
 		},
-		hydraURL:    strings.TrimRight(hydraURL, "/"),
-		userAgent:   userAgent,
-		minInterval: minInterval,
+		hydraURL:     strings.TrimRight(hydraURL, "/"),
+		userAgent:    userAgent,
+		baseInterval: minInterval,
+		curInterval:  minInterval,
+		baseBackoff:  5 * time.Second,
+		maxBackoff:   90 * time.Second,
+		maxInterval:  60 * time.Second,
+		jitterMax:    time.Second,
+		maxAttempts:  6,
+	}
+}
+
+func isRetryableHydraStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -69,20 +95,24 @@ func (h *HydraClient) QueryBuildStatus(ctx context.Context, project, jobset, job
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if h.circuitBreakerOpen {
-		return fmt.Sprintf("Circuit Breaker (%s)", h.circuitBreakerReason), jobURL
-	}
-
 	var statusCode int
 	var body []byte
+	var lastReason string
 
-	for attempt := 0; attempt < 3; attempt++ {
-		if !h.lastRequest.IsZero() {
-			if wait := h.minInterval - time.Since(h.lastRequest); wait > 0 {
-				select {
-				case <-time.After(wait):
-				case <-ctx.Done():
-					return "Canceled", jobURL
+	attempts := max(1, h.maxAttempts)
+	for attempt := 0; attempt < attempts; attempt++ {
+		if ctx.Err() != nil {
+			return hydraThrottledStatus, jobURL
+		}
+
+		if !h.lastRequest.IsZero() && h.curInterval > 0 {
+			wait := h.curInterval - time.Since(h.lastRequest)
+			if wait > 0 {
+				if h.jitterMax > 0 {
+					wait += time.Duration(rand.IntN(int(min(h.jitterMax, 500*time.Millisecond))))
+				}
+				if !sleepContext(ctx, wait) {
+					return hydraThrottledStatus, jobURL
 				}
 			}
 		}
@@ -96,10 +126,19 @@ func (h *HydraClient) QueryBuildStatus(ctx context.Context, project, jobset, job
 
 		resp, err := h.client.Do(req)
 		if err != nil {
-			if h.recordFailure("Hydra network error") {
-				return "Hydra Error (Throttled)", jobURL
+			if ctx.Err() != nil {
+				return hydraThrottledStatus, jobURL
 			}
-			sleepWithJitter(ctx, time.Duration(1<<attempt)*time.Second)
+			lastReason = "Hydra network error"
+			h.curInterval = min(max(h.curInterval*2, h.baseBackoff), h.maxInterval)
+			if attempt+1 < attempts {
+				wait := h.backoffDelay("", attempt)
+				fmt.Fprintf(os.Stderr, "[hydra] retrying %s (%v) in %s (attempt %d/%d)\n",
+					jobName, err, wait.Round(time.Millisecond), attempt+1, attempts)
+				if !sleepContext(ctx, wait) {
+					return hydraThrottledStatus, jobURL
+				}
+			}
 			continue
 		}
 
@@ -107,29 +146,49 @@ func (h *HydraClient) QueryBuildStatus(ctx context.Context, project, jobset, job
 		b, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 
-		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
-			reason := fmt.Sprintf("HTTP %d", statusCode)
-			if h.recordFailure(reason) {
-				return fmt.Sprintf("Throttled (%s)", reason), jobURL
+		if isRetryableHydraStatus(statusCode) {
+			lastReason = fmt.Sprintf("HTTP %d", statusCode)
+			h.curInterval = min(max(h.curInterval*2, h.baseBackoff), h.maxInterval)
+			if attempt+1 < attempts {
+				wait := h.backoffDelay(resp.Header.Get("Retry-After"), attempt)
+				fmt.Fprintf(os.Stderr, "[hydra] retrying %s (%s) in %s (attempt %d/%d)\n",
+					jobName, lastReason, wait.Round(time.Millisecond), attempt+1, attempts)
+				if !sleepContext(ctx, wait) {
+					return hydraThrottledStatus, jobURL
+				}
 			}
-			wait := retryDelay(resp.Header.Get("Retry-After"), attempt)
-			sleepWithJitter(ctx, wait)
 			continue
 		}
 
 		if readErr != nil {
-			return "Read error", jobURL
+			lastReason = "Read error"
+			if attempt+1 < attempts {
+				wait := h.backoffDelay("", attempt)
+				if !sleepContext(ctx, wait) {
+					return hydraThrottledStatus, jobURL
+				}
+			}
+			continue
 		}
 
-		h.consecutiveFailures = 0
+		if h.curInterval > h.baseInterval {
+			h.curInterval = max(h.baseInterval, h.curInterval/2)
+		}
 		body = b
+		lastReason = ""
 		break
 	}
 
-	if statusCode != http.StatusOK {
-		if statusCode == 0 {
-			return "Connection error", jobURL
+	if lastReason != "" {
+		switch lastReason {
+		case "Hydra network error", "HTTP 429", "HTTP 503":
+			return hydraThrottledStatus, jobURL
+		default:
+			return lastReason, jobURL
 		}
+	}
+
+	if statusCode != http.StatusOK {
 		// Hydra returns 404 for nonexistent jobs on a branch/platform.
 		if statusCode == http.StatusNotFound {
 			return "No data", jobURL
@@ -140,29 +199,31 @@ func (h *HydraClient) QueryBuildStatus(ctx context.Context, project, jobset, job
 	return parseHydraBuildHTML(string(body)), jobURL
 }
 
-func (h *HydraClient) recordFailure(reason string) bool {
-	h.consecutiveFailures++
-	if h.consecutiveFailures >= 3 {
-		h.circuitBreakerOpen = true
-		h.circuitBreakerReason = reason
-		fmt.Fprintf(os.Stderr, "WARNING: Repeated Hydra failures (%s). Circuit breaker open to prevent DoS.\n", reason)
-		return true
-	}
-	return false
-}
-
-func retryDelay(retryAfter string, attempt int) time.Duration {
-	if s, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && s > 0 && s < 60 {
+func (h *HydraClient) backoffDelay(retryAfter string, attempt int) time.Duration {
+	if s, err := strconv.Atoi(strings.TrimSpace(retryAfter)); err == nil && s > 0 && s <= 120 {
 		return time.Duration(s) * time.Second
 	}
-	return time.Duration(2*(1<<attempt)) * time.Second
+	base := h.baseBackoff * (1 << min(attempt, 6))
+	if h.maxBackoff > 0 && base > h.maxBackoff {
+		base = h.maxBackoff
+	}
+	if h.jitterMax > 0 {
+		base += time.Duration(rand.IntN(int(h.jitterMax)))
+	}
+	return base
 }
 
-func sleepWithJitter(ctx context.Context, base time.Duration) {
-	jitter := time.Duration(rand.IntN(500)) * time.Millisecond
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
 	select {
-	case <-time.After(base + jitter):
+	case <-t.C:
+		return true
 	case <-ctx.Done():
+		return false
 	}
 }
 

@@ -62,7 +62,7 @@ jobs:
       matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
     name: Eval ${{ matrix.channel }} (${{ matrix.platform }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     steps:
       - name: Install Nix
@@ -81,7 +81,8 @@ jobs:
             --team ngi \
             --channels "${{ matrix.channel }}" \
             --platforms "${{ matrix.platform }}" \
-            --hydra-interval 4s \
+            --hydra-interval 5s \
+            --job-timeout 28m \
             --allow-failures \
             --verbose \
             --format json \
